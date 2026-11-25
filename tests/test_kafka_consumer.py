@@ -124,7 +124,13 @@ def test_propagacao_captured_at_para_start_at():
     if not audio_file.exists():
         pytest.skip("audio6.ogg não encontrado")
 
-    data, sr = librosa.load(str(audio_file), sr=16000, mono=True)
+    import soundfile as sf
+    import scipy.signal
+    data, sr = sf.read(str(audio_file), dtype="float32")
+    if data.ndim > 1:
+        data = data.mean(axis=1)
+    if sr != 16000:
+        data = scipy.signal.resample_poly(data, 16000, sr)
     base_captured_iso = "2026-10-21T15:30:00.000000+00:00"
 
     # Envia o áudio em chunks de 100ms

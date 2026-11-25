@@ -10,8 +10,16 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Deque, Generator, List, Optional, Union
 import numpy as np
-import torch
-from silero_vad import load_silero_vad
+
+try:
+    import torch
+except ImportError:
+    torch = None
+
+try:
+    from silero_vad import load_silero_vad
+except ImportError:
+    load_silero_vad = None
 
 
 class VADState(Enum):
@@ -92,7 +100,13 @@ class VADSegmenter:
 
         # Carrega modelo offline
         self.use_onnx = use_onnx
-        self.model = load_silero_vad(onnx=use_onnx)
+        if load_silero_vad is not None and torch is not None:
+            try:
+                self.model = load_silero_vad(onnx=use_onnx)
+            except Exception:
+                self.model = None
+        else:
+            self.model = None
 
         # Estado da máquina
         self.state = VADState.SILENCE
@@ -147,7 +161,8 @@ class VADSegmenter:
         """
         Reinicia o estado interno do segmentador e do modelo Silero VAD.
         """
-        self.model.reset_states()
+        if self.model is not None and hasattr(self.model, "reset_states"):
+            self.model.reset_states()
         self.state = VADState.SILENCE
         self.pre_roll_buffer.clear()
         self.current_speech_chunks.clear()
@@ -163,11 +178,15 @@ class VADSegmenter:
 
     def _evaluate_chunk(self, chunk: np.ndarray) -> float:
         """
-        Submete um chunk de 512 amostras ao Silero VAD e retorna a probabilidade de fala.
+        Submete um chunk de 512 amostras ao Silero VAD ou calcula energia RMS.
         """
-        chunk_tensor = torch.from_numpy(chunk)
-        prob = self.model(chunk_tensor, self.sample_rate).item()
-        return prob
+        if self.model is not None and torch is not None:
+            chunk_tensor = torch.from_numpy(chunk)
+            prob = self.model(chunk_tensor, self.sample_rate).item()
+            return prob
+        # Fallback leve baseado em energia RMS (sem depender de PyTorch)
+        rms = float(np.sqrt(np.mean(chunk**2)))
+        return min(1.0, rms * 15.0)
 
     def _create_batch(self) -> Optional[AudioBatch]:
         """

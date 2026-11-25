@@ -1,18 +1,21 @@
 # ==============================================================================
 # Dockerfile.jetson: Componente I5 Otimizado para NVIDIA Jetson (Orin / Nano)
-# Arquitetura: ARM64 (aarch64) com JetPack 5.x / 6.x (L4T) e TensorRT Nativo
+# Arquitetura: ARM64 (aarch64) com TensorRT Nativo e SEM dependência de PyTorch
 # ==============================================================================
 
-# Imagem base oficial NVIDIA JetPack com PyTorch e CUDA pré-compilados para Tegra
-FROM nvcr.io/nvidia/l4t-pytorch:r35.2.1-pth2.0-py3
+# Imagem base oficial NVIDIA TensorRT Runtime (ultra-leve, sem PyTorch)
+FROM nvcr.io/nvidia/l4t-tensorrt:r10.3.0-runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app
 
-# 1. Dependências do sistema: ALSA, PulseAudio, compilação, ffmpeg e librdkafka ARM64
+# 1. Dependências do sistema: ALSA, PulseAudio, compilação, ffmpeg, python3-pip e librdkafka
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3-pip \
+    python3-dev \
+    build-essential \
     librdkafka-dev \
     alsa-utils \
     pulseaudio-utils \
@@ -22,12 +25,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# 2. Instalação das dependências Python
-# Observação: Removemos torch do requirements.txt pois a imagem L4T já traz o PyTorch acelerado para Jetson
+# 2. Instalação das dependências Python leves (sem PyTorch/Transformers)
 COPY requirements.txt .
-RUN grep -v "^torch" requirements.txt > /tmp/reqs_jetson.txt && \
-    pip3 install --no-cache-dir --upgrade pip && \
-    pip3 install --no-cache-dir -r /tmp/reqs_jetson.txt
+RUN pip3 install --no-cache-dir --upgrade pip && \
+    pip3 install --no-cache-dir -r requirements.txt
 
 # 3. Cópia do código-fonte e scripts
 COPY . .
