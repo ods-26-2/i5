@@ -64,15 +64,18 @@ class VADSegmenter:
     def __init__(
         self,
         sample_rate: int = 16000,
-        speech_threshold: float = 0.5,
-        silence_threshold_ms: int = 700,
-        pre_speech_pad_ms: int = 250,
-        post_speech_pad_ms: int = 200,
+        speech_threshold: float = 0.45,
+        silence_threshold_ms: int = 650,
+        pre_speech_pad_ms: int = 350,
+        post_speech_pad_ms: int = 250,
         min_speech_duration_ms: int = 250,
         use_onnx: bool = True,
+        background_drop_ratio: float = 0.35,
+        max_speech_duration_s: float = 10.0,
+        min_trigger_snr: float = 1.6,
     ):
         """
-        Inicializa o segmentador VAD.
+        Inicializa o segmentador VAD com separação entre voz em primeiro plano e vozes de fundo.
 
         Args:
             sample_rate: Taxa de amostragem (padrão 16000 Hz).
@@ -82,17 +85,24 @@ class VADSegmenter:
             post_speech_pad_ms: Duração de áudio pós-fala (ms) para evitar cortes abruptos.
             min_speech_duration_ms: Duração mínima de fala para aceitar o batch e descartar ruídos curtos.
             use_onnx: Se verdadeiro, usa ONNX Runtime (recomendado para máxima performance em CPU).
+            background_drop_ratio: Razão de energia abaixo do pico do locutor principal (ex: 0.25 = -12 dB)
+                                   abaixo da qual vozes distantes de fundo não impedem o fechamento do lote.
+            max_speech_duration_s: Duração máxima contínua (s) para forçar emissão em ambientes ruidosos.
+            min_trigger_snr: Razão mínima sobre o ruído ambiente para iniciar captura em salas barulhentas.
         """
         if sample_rate != 16000:
             raise ValueError(f"Silero VAD requer sample_rate=16000 Hz, recebido: {sample_rate}")
 
         self.sample_rate = sample_rate
         self.speech_threshold = speech_threshold
-        self.negative_threshold = max(0.1, speech_threshold - 0.15)  # Histerese
+        self.negative_threshold = max(0.15, speech_threshold - 0.15)  # Histerese
         self.silence_threshold_samples = int(sample_rate * silence_threshold_ms / 1000)
         self.pre_pad_samples = int(sample_rate * pre_speech_pad_ms / 1000)
         self.post_pad_samples = int(sample_rate * post_speech_pad_ms / 1000)
         self.min_speech_samples = int(sample_rate * min_speech_duration_ms / 1000)
+        self.background_drop_ratio = float(background_drop_ratio)
+        self.max_speech_samples = int(sample_rate * max_speech_duration_s) if max_speech_duration_s > 0 else 0
+        self.min_trigger_snr = float(min_trigger_snr)
 
         # Número de chunks no buffer circular de pre-roll
         self.max_pre_roll_chunks = max(1, int(np.ceil(self.pre_pad_samples / self.CHUNK_SIZE)))
@@ -108,12 +118,15 @@ class VADSegmenter:
         else:
             self.model = None
 
-        # Estado da máquina
+        # Estado da máquina e rastreamento adaptativo de energia (locutor próximo vs. vozes de fundo)
         self.state = VADState.SILENCE
         self.pre_roll_buffer: Deque[np.ndarray] = deque(maxlen=self.max_pre_roll_chunks)
         self.current_speech_chunks: List[np.ndarray] = []
         self.last_speech_chunk_idx: int = 0
         self.consecutive_silence_samples: int = 0
+        self._ambient_rms_ema: float = 0.002
+        self._foreground_rms_ema: float = 0.0
+        self._quiet_frames_seen: int = 0
 
         # Base de tempo e contagem de amostras
         self.total_processed_samples: int = 0
@@ -168,6 +181,9 @@ class VADSegmenter:
         self.current_speech_chunks.clear()
         self.last_speech_chunk_idx = 0
         self.consecutive_silence_samples = 0
+        self._ambient_rms_ema = 0.002
+        self._foreground_rms_ema = 0.0
+        self._quiet_frames_seen = 0
         self.total_processed_samples = 0
         self.batch_start_sample = 0
         self.batch_counter = 0
@@ -289,45 +305,95 @@ class VADSegmenter:
             chunk_sample_pos = self.total_processed_samples
             self.total_processed_samples += self.CHUNK_SIZE
 
+            chunk_rms = float(np.sqrt(np.mean(chunk * chunk)))
             prob = self._evaluate_chunk(chunk)
 
             if self.state == VADState.SILENCE:
-                if prob >= self.speech_threshold:
+                # Exige que a voz tenha energia acima de conversas muito distantes/sussurros de fundo
+                snr_ok = (
+                    chunk_rms >= max(0.003, self._ambient_rms_ema * self.min_trigger_snr)
+                    or prob >= min(0.85, self.speech_threshold + 0.25)
+                )
+                if prob >= self.speech_threshold and snr_ok:
                     # Início da fala detectada!
                     self.state = VADState.SPEAKING
-                    # O início do batch inclui os frames do pre-roll buffer
                     pre_roll_samples = len(self.pre_roll_buffer) * self.CHUNK_SIZE
                     self.batch_start_sample = chunk_sample_pos - pre_roll_samples
                     self.current_speech_chunks = list(self.pre_roll_buffer)
                     self.current_speech_chunks.append(chunk)
                     self.last_speech_chunk_idx = len(self.current_speech_chunks)
                     self.consecutive_silence_samples = 0
+                    self._foreground_rms_ema = chunk_rms
                     self.pre_roll_buffer.clear()
                 else:
-                    # Permanece em silêncio: alimenta buffer circular de pre-roll
+                    # Atualiza piso de ruído/murmúrio ambiente suavemente enquanto em silêncio
+                    self._ambient_rms_ema = 0.92 * self._ambient_rms_ema + 0.08 * chunk_rms
+                    if chunk_rms < 0.0015:
+                        self._quiet_frames_seen += 1
                     self.pre_roll_buffer.append(chunk)
 
             elif self.state == VADState.SPEAKING:
+                # Ambiente tem ruído/conversa de fundo se _ambient_rms_ema >= 0.003 OU se o microfone
+                # já ligou direto no meio de conversa contínua (sem nunca ter visto silêncio real).
+                is_clean_studio_silence = (self._quiet_frames_seen >= 15 and self._ambient_rms_ema < 0.002)
+                has_noisy_background = not is_clean_studio_silence
+
+                # Se o ambiente já tinha conversa baixa de fundo e o buffer abriu nesse murmúrio,
+                # quando entra a voz forte do cliente (> 3.2x o nível anterior), descarta o murmúrio
+                # anterior preservando apenas o pre-roll de 350ms do cliente!
+                if (
+                    has_noisy_background
+                    and self.background_drop_ratio > 0.0
+                    and len(self.current_speech_chunks) > self.max_pre_roll_chunks + 8
+                    and self._foreground_rms_ema > 0.0
+                    and chunk_rms > max(0.03, self._foreground_rms_ema * 3.2)
+                    and prob >= self.speech_threshold
+                ):
+                    keep_pre = self.current_speech_chunks[-self.max_pre_roll_chunks :]
+                    self.current_speech_chunks = list(keep_pre)
+                    self.batch_start_sample = chunk_sample_pos - (len(keep_pre) * self.CHUNK_SIZE)
+                    self._foreground_rms_ema = chunk_rms
+                    self.consecutive_silence_samples = 0
+
                 self.current_speech_chunks.append(chunk)
 
-                if prob >= self.negative_threshold:
-                    # Locução ativa continuando
+                # Gate de primeiro plano: quando há ruído/vozes de fundo reais no ambiente,
+                # fecha o lote assim que a energia cai de volta ao patamar de fundo (< 22% da voz principal).
+                foreground_energy_ok = (
+                    not has_noisy_background
+                    or self.background_drop_ratio <= 0.0
+                    or self._foreground_rms_ema < 0.025
+                    or chunk_rms >= (self._foreground_rms_ema * self.background_drop_ratio)
+                )
+
+                if prob >= self.negative_threshold and foreground_energy_ok:
+                    # Locução principal ativa: atualiza EMA da energia da voz principal
+                    self._foreground_rms_ema = 0.85 * self._foreground_rms_ema + 0.15 * chunk_rms
                     self.last_speech_chunk_idx = len(self.current_speech_chunks)
                     self.consecutive_silence_samples = 0
                 else:
-                    # Frame silencioso durante locução
+                    # Frame silencioso ou apenas conversa distante ao fundo
                     self.consecutive_silence_samples += self.CHUNK_SIZE
-                    if self.consecutive_silence_samples >= self.silence_threshold_samples:
-                        # Limiar de silêncio atingido: encerra e emite o batch
-                        batch = self._create_batch()
-                        if batch is not None:
-                            batches.append(batch)
 
-                        # Transição de volta para SILENCE
-                        self.state = VADState.SILENCE
-                        self.current_speech_chunks.clear()
-                        self.last_speech_chunk_idx = 0
-                        self.consecutive_silence_samples = 0
+                current_samples = len(self.current_speech_chunks) * self.CHUNK_SIZE
+                reached_max_duration = (
+                    self.max_speech_samples > 0 and current_samples >= self.max_speech_samples
+                )
+
+                if self.consecutive_silence_samples >= self.silence_threshold_samples or reached_max_duration:
+                    batch = self._create_batch()
+                    if batch is not None:
+                        batches.append(batch)
+
+                    # Atualiza piso ambiente caso tenha encerrado sobre ruído de fundo
+                    if chunk_rms < self._foreground_rms_ema * 0.5:
+                        self._ambient_rms_ema = 0.7 * self._ambient_rms_ema + 0.3 * chunk_rms
+
+                    self.state = VADState.SILENCE
+                    self.current_speech_chunks.clear()
+                    self.last_speech_chunk_idx = 0
+                    self.consecutive_silence_samples = 0
+                    self._foreground_rms_ema = 0.0
 
         return batches
 

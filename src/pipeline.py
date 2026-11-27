@@ -177,26 +177,29 @@ class RealtimeSpeechPipeline:
         elif AudioPreprocessor is not None:
             self.preprocessor = AudioPreprocessor(
                 target_sample_rate=self.sample_rate,
-                lowcut=prep_cfg.get("lowcut_hz", 80.0),
-                highcut=prep_cfg.get("highcut_hz", 7500.0),
+                lowcut=prep_cfg.get("lowcut_hz", 100.0),
+                highcut=prep_cfg.get("highcut_hz", 7000.0),
                 filter_order=prep_cfg.get("filter_order", 5),
-                enable_spectral_subtraction=prep_cfg.get("enable_spectral_subtraction", False),
+                enable_spectral_subtraction=prep_cfg.get("enable_spectral_subtraction", True),
+                target_rms=prep_cfg.get("target_rms", 0.08),
             )
         else:
             self.preprocessor = None
 
-        # Voice Activity Detection (Silero VAD na CPU via ONNX)
+        # Voice Activity Detection (Silero VAD na CPU via ONNX + separação de voz de fundo)
         if segmenter is not None:
             self.segmenter = segmenter
         elif VADSegmenter is not None:
             self.segmenter = VADSegmenter(
                 sample_rate=self.sample_rate,
-                speech_threshold=vad_cfg.get("speech_threshold", 0.50),
-                silence_threshold_ms=vad_cfg.get("silence_threshold_ms", 700),
-                pre_speech_pad_ms=vad_cfg.get("pre_speech_pad_ms", 250),
-                post_speech_pad_ms=vad_cfg.get("post_speech_pad_ms", 200),
+                speech_threshold=vad_cfg.get("speech_threshold", 0.45),
+                silence_threshold_ms=vad_cfg.get("silence_threshold_ms", 550),
+                pre_speech_pad_ms=vad_cfg.get("pre_speech_pad_ms", 350),
+                post_speech_pad_ms=vad_cfg.get("post_speech_pad_ms", 250),
                 min_speech_duration_ms=vad_cfg.get("min_speech_duration_ms", 250),
                 use_onnx=vad_cfg.get("use_onnx", True),
+                background_drop_ratio=vad_cfg.get("background_drop_ratio", 0.25),
+                max_speech_duration_s=vad_cfg.get("max_speech_duration_s", 10.0),
             )
         else:
             self.segmenter = None
@@ -233,24 +236,34 @@ class RealtimeSpeechPipeline:
                         if tpl and self.keyword_spotter._cosine_similarity(env, tpl) >= 0.92:
                             return True, raw_kw, 0.95
 
-                    # Para áudio humano real: transcreve a janela inicial (~3.0s) sem cortar a sílaba
-                    # de "Lexie" / "Lexi" ao meio, verificando se o termo de ativação foi dito no início.
+                    # Para áudio humano real: avalia o áudio realçado (até 8s completos para não perder
+                    # "Lexie" mesmo se houve conversa de fundo no início) e armazena em cache para evitar
+                    # rodar o Whisper 2 vezes sobre o mesmo lote!
                     arr = np.asarray(prefix_samples, dtype=np.float32) if np is not None else prefix_samples
                     res_json = self.transcritor.transcrever_audio(arr, sampling_rate=sr, origem=self.origem)
                     env_dict = json.loads(res_json) if isinstance(res_json, str) else res_json
                     pl_pref = env_dict.get("payload", {})
-                    texto_prefixo = pl_pref.get("transcribed_text") or pl_pref.get("texto_transcrito", "")
-                    matched, kw = self.keyword_spotter.detect_in_text(texto_prefixo)
-                    print(f"[I5 - KWS] Início do áudio ouvido: \"{texto_prefixo}\" -> Wake word ('lexie'/'lexi') detectada: {matched}")
+                    texto_ouvido = pl_pref.get("transcribed_text") or pl_pref.get("texto_transcrito", "")
+                    matched, kw, texto_recortado = self.keyword_spotter.extract_from_wake_word(texto_ouvido)
+                    print(f"[I5 - KWS] Áudio ouvido: \"{texto_ouvido}\" -> Wake word ('lexie') detectada: {matched}")
+                    if matched:
+                        if texto_recortado and texto_recortado != texto_ouvido:
+                            from src.kafka_publisher import normalizar_texto_i5
+                            pl_pref["transcribed_text"] = texto_recortado
+                            pl_pref["normalized_text"] = normalizar_texto_i5(texto_recortado)
+                        self._last_kws_cached_envelope = env_dict
+                    else:
+                        self._last_kws_cached_envelope = None
                     return matched, kw, (0.95 if matched else 0.10)
 
                 prefix_detector = _verificar_prefixo_curto
 
+            self._last_kws_cached_envelope: Optional[dict] = None
             self.keyword_spotter = KeywordSpotter(
                 keywords=wake_words or list(DEFAULT_WAKE_WORDS),
                 sample_rate=self.sample_rate,
                 enabled=self.enable_wake_word,
-                prefix_window_sec=3.0 if prefix_detector is not None else 1.5,
+                prefix_window_sec=8.0 if prefix_detector is not None else 1.5,
                 custom_detector=prefix_detector,
             )
 
@@ -291,22 +304,34 @@ class RealtimeSpeechPipeline:
             timestamp_inicio = getattr(batch, "start_at", None) or datetime.datetime.now(datetime.timezone.utc).isoformat()
             origem = batch.metadata.get("origem", self.origem)
 
-            # 2. Chama a IA que retorna o JSON oficial (String)
-            json_contrato_string = self.transcritor.transcrever_audio(
-                audio_array=batch.audio,
-                sampling_rate=batch.sample_rate,
-                origem=origem,
-                timestamp_inicio=timestamp_inicio,
-            )
-
-            inference_time_ms = (time.perf_counter() - inference_start) * 1000
-
-            # 3. Lê o JSON de volta para extrair dados
-            if isinstance(json_contrato_string, str):
-                dados_contrato = json.loads(json_contrato_string)
+            # 2. Reutiliza transcrição já feita pelo KWS (quando o lote completo <= 8s já foi transcrito)
+            # ou chama o Whisper sobre o áudio realçado (denoise + AGC)
+            cached_env = batch.metadata.pop("_cached_envelope", None) if isinstance(batch.metadata, dict) else None
+            if cached_env is not None and batch.duration <= 8.0:
+                cached_env["source_id"] = origem
+                if getattr(batch, "start_at", None):
+                    from src.kafka_publisher import format_iso_utc
+                    inicio_iso = format_iso_utc(batch.start_at)
+                    fim_iso = format_iso_utc(getattr(batch, "end_at", None) or inicio_iso)
+                    cached_env["captured_at"] = inicio_iso
+                    cached_env["payload"]["start_at"] = inicio_iso
+                    cached_env["payload"]["end_at"] = fim_iso
+                dados_contrato = cached_env
+                json_contrato_string = json.dumps(dados_contrato, ensure_ascii=False, indent=2)
+                inference_time_ms = (time.perf_counter() - inference_start) * 1000
             else:
-                dados_contrato = json_contrato_string
-                json_contrato_string = json.dumps(dados_contrato, ensure_ascii=False)
+                json_contrato_string = self.transcritor.transcrever_audio(
+                    audio_array=batch.audio,
+                    sampling_rate=batch.sample_rate,
+                    origem=origem,
+                    timestamp_inicio=timestamp_inicio,
+                )
+                inference_time_ms = (time.perf_counter() - inference_start) * 1000
+                if isinstance(json_contrato_string, str):
+                    dados_contrato = json.loads(json_contrato_string)
+                else:
+                    dados_contrato = json_contrato_string
+                    json_contrato_string = json.dumps(dados_contrato, ensure_ascii=False)
 
             payload_interno = dados_contrato.get("payload", {})
             texto_extraido = (
@@ -375,18 +400,22 @@ class RealtimeSpeechPipeline:
 
     def dispatch_batch_if_activated(self, batch: AudioBatch) -> bool:
         """
-        Avalia na CPU se o lote detectado pelo VAD inicia com o termo de ativação
-        (ou se o modo contínuo está ativo) antes de despachá-lo para a fila da GPU.
-
-        Returns:
-            True se o lote foi enfileirado para inferência no Whisper (GPU);
-            False se foi bloqueado pelo filtro de Keyword Spotting na CPU.
+        Realça o lote de áudio (redução espectral de ruído + AGC), avalia na CPU/KWS se
+        contém o termo de ativação ("Lexie") e despacha para publicação/GPU.
         """
+        if self.apply_noise_filter and self.preprocessor is not None and hasattr(self.preprocessor, "enhance_batch"):
+            batch.audio = self.preprocessor.enhance_batch(batch.audio)
+
+        self._last_kws_cached_envelope = None
         self.keyword_spotter.enabled = self.enable_wake_word
         kws_result: WakeWordResult = self.keyword_spotter.check_batch(batch)
 
         if not hasattr(batch, "metadata") or batch.metadata is None:
             batch.metadata = {}
+
+        if self._last_kws_cached_envelope is not None:
+            batch.metadata["_cached_envelope"] = self._last_kws_cached_envelope
+            self._last_kws_cached_envelope = None
 
         batch.metadata["kws_checked"] = True
         batch.metadata["kws_detected"] = kws_result.detected

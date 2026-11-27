@@ -31,7 +31,7 @@ except ImportError:
 
 DEFAULT_WAKE_WORDS: Tuple[str, ...] = ("lexie",)
 
-# Variações fonéticas/ortográficas equivalentes para "Lexie" (comuns em ASR em português)
+# Variações fonéticas/ortográficas equivalentes para "Lexie" (comuns em ASR Whisper em português com ruído)
 LEXIE_ALIASES: Tuple[str, ...] = (
     "lexie",
     "lexi",
@@ -40,9 +40,23 @@ LEXIE_ALIASES: Tuple[str, ...] = (
     "leksi",
     "lex",
     "leci",
+    "lecy",
     "lecce",
+    "lechi",
+    "lesi",
+    "alex",
     "alexia",
     "alexa",
+    "leque",
+    "lets",
+)
+
+LEXIE_BIGRAM_ALIASES: Tuple[Tuple[str, str], ...] = (
+    ("le", "se"),
+    ("le", "si"),
+    ("le", "xi"),
+    ("le", "que"),
+    ("ole", "xi"),
 )
 
 
@@ -158,43 +172,65 @@ class KeywordSpotter:
         env = self._compute_normalized_envelope(prefix, num_bins=25)
         self._templates[norm_kw] = env
 
-    def detect_in_text(self, text: str) -> Tuple[bool, Optional[str]]:
-        """
-        Verifica se uma string de transcrição ou prefixo inicia com a wake word
-        configurada ("Lexie" ou variações fonéticas do ASR como "lexi", "lxi", "lex", "leci").
-        Inspeciona as primeiras 4 palavras do lote.
-        """
-        norm_text = normalizar_termo(text)
-        if not norm_text:
-            return False, None
+    @staticmethod
+    def _is_lexie_token(tok: str) -> bool:
+        """Verifica se um token normalizado corresponde foneticamente a 'Lexie'."""
+        if not tok or len(tok) < 3:
+            return False
+        if (
+            tok in LEXIE_ALIASES
+            or tok.startswith("lex")
+            or tok.startswith("lek")
+            or tok.startswith("lxi")
+        ):
+            return True
+        if tok[0] in ("l", "a") and (
+            difflib.SequenceMatcher(None, tok, "lexie").ratio() >= 0.74
+            or difflib.SequenceMatcher(None, tok, "lexi").ratio() >= 0.75
+        ):
+            return True
+        return False
 
-        tokens = norm_text.split()
-        initial_tokens = tokens[:4]
+    def extract_from_wake_word(self, text: str, max_search_tokens: int = 24) -> Tuple[bool, Optional[str], str]:
+        """
+        Procura a wake word ao longo do texto transcrito (até `max_search_tokens` palavras)
+        mesmo que conversas de fundo tenham ocorrido nos primeiros segundos do lote, e recorta
+        o texto a partir da wake word para descartar a conversa paralela anterior.
+        """
+        if not isinstance(text, str) or not text.strip():
+            return False, None, ""
+
+        raw_words = text.strip().split()
+        norm_words = [normalizar_termo(w) for w in raw_words]
+        limit = min(len(norm_words), max_search_tokens)
 
         for raw_kw, norm_kw in zip(self.keywords, self.normalized_keywords):
             if not norm_kw:
                 continue
 
             if norm_kw in LEXIE_ALIASES:
-                for tok in initial_tokens:
-                    if (
-                        tok in LEXIE_ALIASES
-                        or tok.startswith("lex")
-                        or tok.startswith("lek")
-                        or tok.startswith("lxi")
-                        or difflib.SequenceMatcher(None, tok, "lexie").ratio() >= 0.75
-                        or difflib.SequenceMatcher(None, tok, "lexi").ratio() >= 0.75
-                    ):
-                        return True, raw_kw
+                for idx in range(limit):
+                    tok = norm_words[idx]
+                    if self._is_lexie_token(tok):
+                        trimmed = " ".join(raw_words[idx:])
+                        return True, raw_kw, trimmed
+                    if idx + 1 < limit and (tok, norm_words[idx + 1]) in LEXIE_BIGRAM_ALIASES:
+                        trimmed = "Lexie " + " ".join(raw_words[idx + 2 :])
+                        return True, raw_kw, trimmed.strip()
             else:
-                if (
-                    norm_text == norm_kw
-                    or norm_text.startswith(norm_kw + " ")
-                    or norm_kw in initial_tokens
-                ):
-                    return True, raw_kw
+                for idx in range(limit):
+                    if norm_words[idx] == norm_kw:
+                        return True, raw_kw, " ".join(raw_words[idx:])
 
-        return False, None
+        return False, None, text.strip()
+
+    def detect_in_text(self, text: str, max_tokens: int = 20) -> Tuple[bool, Optional[str]]:
+        """
+        Verifica se uma string de transcrição contém a wake word configurada
+        ("Lexie" ou variações fonéticas do ASR como "lexi", "lxi", "lex", "leci", "leque").
+        """
+        matched, kw, _ = self.extract_from_wake_word(text, max_search_tokens=max_tokens)
+        return matched, kw
 
     def check_batch(self, batch: Any) -> WakeWordResult:
         """

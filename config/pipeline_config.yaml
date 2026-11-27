@@ -27,22 +27,25 @@ kafka:
   poll_timeout_s: 1.0                    # Timeout do poll em segundos
   enable_auto_commit: true               # Confirmação automática de offsets lidos
 
-# Front-End de Áudio na CPU (Filtros e Normalização)
+# Front-End de Áudio na CPU (Filtros, Gating Espectral e Ganho Automático)
 preprocessor:
-  apply_noise_filter: true        # Aplica filtro passa-banda
-  enable_spectral_subtraction: false # Subtração espectral (desativada para blocos curtos)
-  lowcut_hz: 80.0                 # Remove ruído subgrave, DC offset e vento
-  highcut_hz: 7500.0              # Limite superior da fala humana
+  apply_noise_filter: true        # Aplica filtro passa-banda contínuo + limpeza do lote
+  enable_spectral_subtraction: true # Atenuação espectral adaptativa de ruído de fundo por lote
+  lowcut_hz: 100.0                # Remove ruído subgrave, ar-condicionado, hum 60Hz e vento
+  highcut_hz: 7000.0              # Foca na banda de fala humana, cortando chiado agudo
   filter_order: 5                 # Ordem do filtro Butterworth
+  target_rms: 0.08                # Normalização automática de volume (AGC) antes do Whisper
 
-# Voice Activity Detection (Silero VAD na CPU via ONNX)
+# Voice Activity Detection (Silero VAD na CPU + Separação de Voz em Primeiro Plano)
 vad:
-  speech_threshold: 0.50          # Limiar de ativação de fala (0.0 a 1.0)
+  speech_threshold: 0.45          # Sensibilidade calibrada para não perder o início de "Lexie"
   negative_threshold_offset: 0.15 # Histerese para encerramento de locução
-  silence_threshold_ms: 700       # Silêncio consecutivo para fechar o batch (ms)
-  pre_speech_pad_ms: 250          # Margem de áudio antes do início da fala (ms)
-  post_speech_pad_ms: 200         # Margem de áudio após término da fala (ms)
+  silence_threshold_ms: 650       # Fecha o lote rápido após a fala sem quebrar pausas curtas
+  pre_speech_pad_ms: 350          # Preserva 350ms antes da fala (não corta o "L" de "Lexie")
+  post_speech_pad_ms: 250         # Margem pós-fala suave
   min_speech_duration_ms: 250     # Duração mínima para aceitar o lote (ignora estalos)
+  background_drop_ratio: 0.35     # Ignora vozes de fundo >9dB mais baixas que o locutor principal
+  max_speech_duration_s: 10.0     # Evita travar aberto indefinidamente em ambientes barulhentos
   use_onnx: true                  # Otimização CPU com ONNX Runtime
 
 # Modelo ASR (Whisper na GPU)
