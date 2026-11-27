@@ -79,8 +79,8 @@ if [ -z "$JSON_ARG" ]; then
     if [ ${#ARQS[@]} -gt 0 ]; then
         for i in "${!ARQS[@]}"; do
             NOME="$(basename "${ARQS[$i]}")"
-            # Extrai preview do texto se possível
-            TEXTO_PREVIEW="$(grep -o '"texto_transcrito": *"[^"]*"' "${ARQS[$i]}" 2>/dev/null | head -n 1 | cut -d'"' -f4 || echo "")"
+            # Extrai preview do texto se possível (transcribed_text 6c ou texto_transcrito legado)
+            TEXTO_PREVIEW="$(grep -oE '"(transcribed_text|texto_transcrito)": *"[^"]*"' "${ARQS[$i]}" 2>/dev/null | head -n 1 | cut -d'"' -f4 || echo "")"
             if [ -n "$TEXTO_PREVIEW" ]; then
                 echo "  [$((i + 1))] $NOME -> \"$TEXTO_PREVIEW\""
             else
@@ -104,14 +104,14 @@ if [ -z "$JSON_ARG" ]; then
         cat <<EOF > "$TMP_JSON"
 {
   "message_type": "event",
-  "producer": "I5",
+  "schema": "ods.i5.transcript",
   "schema_version": "1.0",
+  "producer": "I5",
+  "source_id": "$ORIGEM",
   "payload": {
-    "origem": "$ORIGEM",
-    "texto_transcrito": "$FRASE",
-    "confianca_geral": 0.95,
+    "transcribed_text": "$FRASE",
     "confidence": 0.95,
-    "duvida_explicita": false
+    "uncertain": false
   }
 }
 EOF

@@ -143,15 +143,33 @@ class TestKafkaPublicationAcceptance(unittest.TestCase):
         self.assertIn("pão", decoded_str)
         evento = json.loads(decoded_str)
 
-        # Valida campos obrigatórios do envelope padrão B1/B2
+        # Valida os 12 campos obrigatórios do envelope EV-SINAL (Arquitetura 6c)
         self.assertIn("message_id", evento)
         uuid.UUID(evento["message_id"])  # Garante UUID válido
         self.assertEqual(evento["message_type"], "event")
         self.assertEqual(evento["schema"], "ods.i5.transcript")
         self.assertEqual(evento["schema_version"], "1.0")
         self.assertEqual(evento["producer"], "I5")
-        self.assertIn("occurred_at", evento)
-        self.assertTrue(evento["occurred_at"].endswith("Z"))
+        self.assertEqual(evento["source_id"], "mic_mesa_05")
+        self.assertIn("session_id", evento)
+        uuid.UUID(evento["session_id"])
+        self.assertIsInstance(evento["sequence"], int)
+        self.assertGreaterEqual(evento["sequence"], 0)
+        self.assertIn("published_at", evento)
+        self.assertTrue(evento["published_at"].endswith("Z"))
+        self.assertIn("captured_at", evento)
+        self.assertTrue(evento["captured_at"].endswith("Z"))
+        self.assertEqual(evento["captured_at"], evento["payload"]["start_at"])
+        self.assertEqual(
+            evento["payload"]["transcribed_text"],
+            "Gostaria de um açaí e pão de queijo com café!",
+        )
+        self.assertEqual(
+            evento["payload"]["normalized_text"],
+            "gostaria de um açaí e pão de queijo com café",
+        )
+        self.assertEqual(evento["payload"]["language"], "pt-BR")
+        self.assertEqual(evento["payload"]["confidence"], 0.88)
 
         valido, motivo = validar_envelope_i5(evento, schema_esperado=DEFAULT_TOPIC)
         self.assertTrue(valido, f"Envelope deveria ser válido, mas falhou: {motivo}")

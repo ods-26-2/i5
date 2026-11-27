@@ -69,18 +69,24 @@ class SpyWhisperTranscritor:
         self.transcribed_batches.append(audio_array)
         return json.dumps(
             {
-                "message_id": f"msg-{self.gpu_calls}",
+                "message_id": f"5f1e2c7a-9b1d-4e0a-8c6f-{self.gpu_calls:012d}",
                 "message_type": "event",
                 "schema": "ods.i5.transcript",
                 "schema_version": "1.0",
                 "producer": "I5",
+                "published_at": "2026-11-04T22:00:00.000Z",
+                "captured_at": "2026-11-04T22:00:00.000Z",
+                "source_id": origem,
+                "session_id": "9c2a1f3e-4d5b-4c6a-9e8f-0a1b2c3d4e5f",
+                "sequence": self.gpu_calls - 1,
                 "artifact_version": "whisper-small-trt-fp16:1.0.0",
-                "occurred_at": "2026-11-04T22:00:00.000Z",
                 "payload": {
-                    "origem": origem,
-                    "texto_transcrito": "Lexie quero um X-Bacon",
-                    "confianca": 0.92,
-                    "confianca_geral": 0.92,
+                    "start_at": "2026-11-04T22:00:00.000Z",
+                    "end_at": "2026-11-04T22:00:02.000Z",
+                    "transcribed_text": "Lexie quero um X-Bacon",
+                    "normalized_text": "lexie quero um x-bacon",
+                    "language": "pt-BR",
+                    "confidence": 0.92,
                     "uncertain": False,
                 },
             }

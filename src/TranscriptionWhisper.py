@@ -42,6 +42,7 @@ try:
         DEFAULT_TOPIC,
         TranscriptKafkaPublisher,
         construir_envelope_transcricao,
+        normalizar_texto_i5,
     )
 except ImportError:
     import p2_runtime as default_p2_runtime
@@ -49,6 +50,7 @@ except ImportError:
         DEFAULT_TOPIC,
         TranscriptKafkaPublisher,
         construir_envelope_transcricao,
+        normalizar_texto_i5,
     )
 
 try:
@@ -149,15 +151,18 @@ class TranscritorWhisper:
         self,
         audio_array: np.ndarray,
         sampling_rate: int = 16000,
-        origem: str = "P5 pendente",
+        origem: str = "mic0",
         timestamp_inicio: Optional[str] = None,
         ruido_excessivo: bool = False,
         kafka_publisher: Optional[TranscriptKafkaPublisher] = None,
+        source_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        sequence: Optional[int] = None,
     ) -> str:
         """
         Executa a transcrição do batch de áudio via `p2.infer(handle, input)`,
         consulta a versão exata em `p2.info(handle)` para preencher `artifact_version`
-        e retorna o envelope JSON padrão B1/B2.
+        e retorna o envelope JSON oficial da Arquitetura 6c (`EV-SINAL` + `ods.i5.transcript`).
         """
         if self.handle is None:
             raise RuntimeError("Engine P2 não está carregado (handle foi liberado).")
@@ -168,6 +173,8 @@ class TranscritorWhisper:
             inicio_dt = datetime.datetime.fromisoformat(
                 timestamp_inicio.replace("Z", "+00:00")
             )
+            if inicio_dt.tzinfo is None:
+                inicio_dt = inicio_dt.replace(tzinfo=datetime.timezone.utc)
 
         duracao_segundos = len(audio_array) / sampling_rate
         fim_dt = inicio_dt + datetime.timedelta(seconds=duracao_segundos)
@@ -182,11 +189,14 @@ class TranscritorWhisper:
             artifact_version = self.artifact_version
 
         # Executa a inferência acelerada na GPU via P2: infer(handle, input)
-        resultado_infer, metricas_p2 = self.p2.infer(self.handle, audio_array)
+        resultado_infer, _metricas_p2 = self.p2.infer(self.handle, audio_array)
 
+        words = None
+        idioma_detectado = self.language
         if isinstance(resultado_infer, dict):
             transcricao = str(
                 resultado_infer.get("text")
+                or resultado_infer.get("transcribed_text")
                 or resultado_infer.get("texto_transcrito")
                 or resultado_infer.get("texto")
                 or ""
@@ -204,32 +214,32 @@ class TranscritorWhisper:
                 confianca = self._calcular_confianca(
                     resultado_infer.get("scores") or resultado_infer.get("token_probs")
                 )
+            if isinstance(resultado_infer.get("words"), list):
+                words = resultado_infer["words"]
+            if resultado_infer.get("language"):
+                idioma_detectado = str(resultado_infer["language"])
         else:
             transcricao = str(resultado_infer).strip()
             confianca = 0.85 if transcricao else 0.0
 
         transcricao_limpa = self._preprocessar_texto(transcricao)
 
-        extra_payload = {}
-        if isinstance(metricas_p2, dict):
-            if "latency_ms" in metricas_p2:
-                extra_payload["latency_ms"] = metricas_p2["latency_ms"]
-            if "gpu_memory_mb" in metricas_p2:
-                extra_payload["gpu_memory_mb"] = metricas_p2["gpu_memory_mb"]
-
         envelope = construir_envelope_transcricao(
-            texto_transcrito=transcricao,
-            confianca=confianca,
-            origem=origem,
-            texto_preprocessado=transcricao_limpa,
-            timestamp_inicio=inicio_dt.isoformat(),
-            timestamp_fim=fim_dt.isoformat(),
+            transcribed_text=transcricao,
+            normalized_text=transcricao_limpa,
+            confidence=confianca,
+            source_id=source_id or origem,
+            session_id=session_id,
+            sequence=sequence,
+            start_at=inicio_dt.isoformat(),
+            end_at=fim_dt.isoformat(),
+            language=idioma_detectado,
+            words=words,
             ruido_excessivo=ruido_excessivo,
             schema=kafka_publisher.topic
             if kafka_publisher
             else os.getenv("KAFKA_TOPIC", DEFAULT_TOPIC),
             artifact_version=artifact_version,
-            extra_payload=extra_payload if extra_payload else None,
         )
 
         # Garante explicitamente artifact_version no topo do envelope JSON de saída
@@ -282,19 +292,11 @@ class TranscritorWhisper:
         return round(confianca_media, 4)
 
     def _preprocessar_texto(self, texto: str) -> str:
-        """Aplica limpeza leve no texto transcrito."""
-        texto = texto.lower()
-        texto = "".join(
-            c
-            for c in unicodedata.normalize("NFD", texto)
-            if unicodedata.category(c) != "Mn"
-        )
-        texto = re.sub(r"(.)\1{2,}", r"\1", texto)
-        texto = re.sub(r"\s+", " ", texto).strip()
-        if self.nlp and texto:
-            doc = self.nlp(texto)
-            texto = " ".join([token.lemma_ for token in doc])
-        return texto
+        """
+        Gera `normalized_text` conforme contrato 6c de `ods.i5.transcript`:
+        minúsculas, pontuação removida, preenchimentos ("eh", "hum") removidos; nada semântico.
+        """
+        return normalizar_texto_i5(texto)
 
     def release(self) -> None:
         """

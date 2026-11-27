@@ -238,7 +238,8 @@ class RealtimeSpeechPipeline:
                     arr = np.asarray(prefix_samples, dtype=np.float32) if np is not None else prefix_samples
                     res_json = self.transcritor.transcrever_audio(arr, sampling_rate=sr, origem=self.origem)
                     env_dict = json.loads(res_json) if isinstance(res_json, str) else res_json
-                    texto_prefixo = env_dict.get("payload", {}).get("texto_transcrito", "")
+                    pl_pref = env_dict.get("payload", {})
+                    texto_prefixo = pl_pref.get("transcribed_text") or pl_pref.get("texto_transcrito", "")
                     matched, kw = self.keyword_spotter.detect_in_text(texto_prefixo)
                     print(f"[I5 - KWS] Início do áudio ouvido: \"{texto_prefixo}\" -> Wake word ('lexie'/'lexi') detectada: {matched}")
                     return matched, kw, (0.95 if matched else 0.10)
@@ -308,8 +309,13 @@ class RealtimeSpeechPipeline:
                 json_contrato_string = json.dumps(dados_contrato, ensure_ascii=False)
 
             payload_interno = dados_contrato.get("payload", {})
-            texto_extraido = payload_interno.get("texto_transcrito", "")
-            confianca_extraida = payload_interno.get("confianca_geral", payload_interno.get("confidence", 0.0))
+            texto_extraido = (
+                payload_interno.get("transcribed_text")
+                or payload_interno.get("texto_transcrito", "")
+            )
+            confianca_extraida = payload_interno.get(
+                "confidence", payload_interno.get("confianca_geral", 0.0)
+            )
             uncertain_flag = payload_interno.get("uncertain", bool(confianca_extraida < 0.5))
 
             # Publica no barramento Kafka (tópico ods.i5.transcript) se o produtor estiver ativo
@@ -685,39 +691,55 @@ def main():
             topic=args.kafka_topic or "ods.i5.transcript",
         )
         print(f"\n[I5 - Replay] Enviando {caminho_json.name} para o Kafka ({pub.bootstrap_servers} -> {pub.topic})...")
-        payload_interno = dados.setdefault("payload", {})
-        texto = payload_interno.get("texto_transcrito") or payload_interno.get("texto", "")
-        conf = payload_interno.get("confianca_geral", payload_interno.get("confidence", 0.95))
+        payload_interno = dados.get("payload", {})
+        texto = (
+            payload_interno.get("transcribed_text")
+            or payload_interno.get("texto_transcrito")
+            or payload_interno.get("texto", "")
+        )
+        conf = float(
+            payload_interno.get(
+                "confidence", payload_interno.get("confianca_geral", 0.95)
+            )
+        )
+        origem_final = (
+            args.origem
+            or dados.get("source_id")
+            or payload_interno.get("origem")
+            or "mic_balcao_1"
+        )
+        start_at = (
+            payload_interno.get("start_at")
+            or payload_interno.get("timestamp_inicio")
+            or dados.get("captured_at")
+        )
+        end_at = (
+            payload_interno.get("end_at")
+            or payload_interno.get("timestamp_fim")
+            or start_at
+        )
 
-        # Garante conformidade com o contrato moderno B1/B2
-        if "uncertain" not in payload_interno:
-            payload_interno["uncertain"] = bool(payload_interno.get("duvida_explicita", False) or conf < 0.5)
-        if "confianca_geral" not in payload_interno:
-            payload_interno["confianca_geral"] = float(conf)
-        if "confidence" not in payload_interno:
-            payload_interno["confidence"] = float(conf)
-        if args.origem:
-            payload_interno["origem"] = args.origem
-        elif "origem" not in payload_interno:
-            payload_interno["origem"] = "mic_balcao_1"
-        if "timestamp_inicio" not in payload_interno:
-            payload_interno["timestamp_inicio"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        if "timestamp_fim" not in payload_interno:
-            payload_interno["timestamp_fim"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        # Reconstrói no contrato canônico 6c (EV-SINAL + ods.i5.transcript)
+        envelope_6c = construir_envelope_transcricao(
+            transcribed_text=texto,
+            normalized_text=payload_interno.get("normalized_text"),
+            confidence=conf,
+            source_id=origem_final,
+            session_id=dados.get("session_id"),
+            sequence=dados.get("sequence"),
+            start_at=start_at,
+            end_at=end_at,
+            language=payload_interno.get("language", "pt-BR"),
+            words=payload_interno.get("words"),
+            ruido_excessivo=bool(
+                payload_interno.get("uncertain", payload_interno.get("duvida_explicita", False))
+            ),
+            schema=pub.topic,
+            artifact_version=dados.get("artifact_version", "whisper-small-trt-fp16:1.0.0"),
+        )
 
-        # Garante message_id único e timestamp fresco
-        import uuid
-        dados["message_id"] = str(uuid.uuid4())
-        dados["message_type"] = "event"
-        dados["producer"] = "I5"
-        dados["schema_version"] = "1.0"
-        dados["artifact_version"] = dados.get("artifact_version", "whisper-small-trt-fp16:1.0.0")
-        dados["published_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
-        dados["occurred_at"] = dados["published_at"]
-        dados["schema"] = pub.topic
-
-        pub.publish_envelope(dados, flush=True)
-        print(f"[I5 - Replay] Sucesso! Texto: \"{texto}\" (conf: {conf})\n")
+        pub.publish_envelope(envelope_6c, flush=True)
+        print(f"[I5 - Replay] Sucesso! Texto: \"{texto}\" (conf: {conf} | source_id: {origem_final})\n")
         return
 
     kafka_pub = None

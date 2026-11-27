@@ -139,8 +139,12 @@ class TestP2GPUAccelerationAcceptance(unittest.TestCase):
 
         envelope = json.loads(saida_json)
         self.assertEqual(
-            envelope["payload"]["texto_transcrito"],
+            envelope["payload"]["transcribed_text"],
             "Quero dois X-Bacon e um suco de laranja",
+        )
+        self.assertEqual(
+            envelope["payload"]["normalized_text"],
+            "quero dois x-bacon e um suco de laranja",
         )
 
     def test_criterio_2_info_handle_preenche_artifact_version_no_envelope_json(self):
@@ -341,12 +345,11 @@ class TestP2GPUAccelerationAcceptance(unittest.TestCase):
             saida = transcritor.transcrever_audio(audio_dummy, sampling_rate=16000)
             envelope = json.loads(saida)
             self.assertEqual(
-                envelope["payload"]["texto_transcrito"],
+                envelope["payload"]["transcribed_text"],
                 "Dois hambúrgueres e uma porção de batata",
             )
             self.assertEqual(envelope["artifact_version"], "whisper-small-p2-official:1.0.0")
             self.assertEqual(envelope["payload"]["confidence"], 0.96)
-            self.assertEqual(envelope["payload"]["confianca_geral"], 0.96)
         finally:
             transcritor.release()
 
