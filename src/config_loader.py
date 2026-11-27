@@ -19,6 +19,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "chunk_duration_ms": 100,
         "simulate_realtime": False,
     },
+    "shm": {
+        "name": "jetson_audio_stream_raw",
+        "size_bytes": 16384,
+        "poll_interval_ms": 5,
+        "retry_interval_s": 1.0,
+    },
     "kafka": {
         "bootstrap_servers": "34.66.235.91:9093",
         "group_id": "i5-transcritor",
@@ -102,6 +108,13 @@ def load_pipeline_config(config_path: Optional[str] = None) -> Dict[str, Any]:
         config["_config_file"] = None
 
     # Variáveis de ambiente sobrescrevem o YAML (env > YAML > default)
+    env_shm_name = os.getenv("P5_SHM_NAME", "").strip()
+    if env_shm_name:
+        config.setdefault("shm", {})["name"] = env_shm_name
+    env_shm_size = os.getenv("P5_SHM_SIZE", "").strip()
+    if env_shm_size:
+        config.setdefault("shm", {})["size_bytes"] = int(env_shm_size)
+
     env_broker = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "").strip()
     if env_broker:
         config.setdefault("kafka", {})["bootstrap_servers"] = env_broker

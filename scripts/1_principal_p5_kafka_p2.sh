@@ -45,8 +45,19 @@ if [ "$ORIGEM_PASSED" = false ]; then
     EXTRA_ARGS=(--origem "$ORIGEM")
 fi
 
+P5_INPUT_MODE="${P5_INPUT_MODE:-shm}"
+P5_SHM_NAME="${P5_SHM_NAME:-jetson_audio_stream_raw}"
+
+if [ "$P5_INPUT_MODE" = "kafka" ]; then
+    INPUT_FLAG="--kafka"
+    INPUT_DESC="Kafka B2 -> Tópico 'ods.p5.audio_chunk' (P5)"
+else
+    INPUT_FLAG="--shm"
+    INPUT_DESC="Shared Memory -> /dev/shm/$P5_SHM_NAME (P5 fora do broker)"
+fi
+
 echo "=================================================================="
-echo "  Entrada de Áudio : Kafka B2 -> Tópico 'ods.p5.audio_chunk' (P5)"
+echo "  Entrada de Áudio : $INPUT_DESC"
 echo "  Origem no Kafka  : $ORIGEM"
 echo "  VAD & Wake Word  : Silero VAD + KWS ('Lexie') na CPU"
 echo "  Inferência ASR   : P2 Runtime (TensorRT Whisper) na GPU"
@@ -55,7 +66,7 @@ echo "  Python Utilizado : $PYTHON_EXEC"
 echo "=================================================================="
 
 exec "$PYTHON_EXEC" src/pipeline.py \
-    --kafka \
+    "$INPUT_FLAG" \
     --publish-kafka \
     --wake-word \
     --wake-words lexie \

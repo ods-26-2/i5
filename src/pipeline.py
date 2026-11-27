@@ -595,6 +595,23 @@ def main():
         help="Desativa a gravação de arquivos JSON de evento",
     )
     parser.add_argument(
+        "--shm",
+        action="store_true",
+        help="Consome áudio em streaming diretamente da Shared Memory do P5 (/dev/shm/jetson_audio_stream_raw)",
+    )
+    parser.add_argument(
+        "--shm-name",
+        type=str,
+        default=None,
+        help="Nome do segmento POSIX Shared Memory do P5 (default: jetson_audio_stream_raw ou P5_SHM_NAME)",
+    )
+    parser.add_argument(
+        "--shm-size",
+        type=int,
+        default=None,
+        help="Tamanho do segmento Shared Memory em bytes (default: 16384 ou P5_SHM_SIZE)",
+    )
+    parser.add_argument(
         "--kafka",
         action="store_true",
         help="Consome áudio em streaming diretamente do barramento Kafka (P5 - ods.p5.audio_chunk)",
@@ -664,6 +681,10 @@ def main():
         config["preprocessor"]["apply_noise_filter"] = False
     if args.no_save_json:
         config["output"]["save_json"] = False
+    if args.shm_name:
+        config.setdefault("shm", {})["name"] = args.shm_name
+    if args.shm_size is not None:
+        config.setdefault("shm", {})["size_bytes"] = args.shm_size
     if args.kafka_broker:
         config.setdefault("kafka", {})["bootstrap_servers"] = args.kafka_broker
 
@@ -752,7 +773,38 @@ def main():
 
     wake_words_list = [w.strip() for w in args.wake_words.split(",") if w.strip()]
 
-    # 3. Modo KAFKA: escuta do barramento de eventos (P5)
+    # 3a. Modo SHARED MEMORY: stream de áudio direto do P5 fora do broker (Sprint 4)
+    if args.shm:
+        from src.shm_audio_consumer import ShmAudioConsumer
+
+        pipeline = RealtimeSpeechPipeline(
+            config=config,
+            origem=args.origem,
+            kafka_publisher=kafka_pub,
+            enable_wake_word=args.wake_word,
+            wake_words=wake_words_list,
+        )
+
+        shm_cfg = config.get("shm", {})
+        print(f"\n=======================================================")
+        print(f"   Iniciando Pipeline I5 via SHARED MEMORY (Stream P5)")
+        print(f"   SHM Name : /dev/shm/{shm_cfg.get('name')}")
+        print(f"   SHM Size : {shm_cfg.get('size_bytes')} bytes")
+        print(f"   Saída B2 : {resolved_broker} -> {args.kafka_topic or DEFAULT_TOPIC}")
+        print(f"   VAD Speech Threshold: {config['vad'].get('speech_threshold')}")
+        print(f"=======================================================\n")
+
+        pipeline.start()
+        consumer = ShmAudioConsumer.from_config(config=config)
+        try:
+            consumer.listen_and_feed(pipeline)
+        finally:
+            pipeline.flush()
+            pipeline.stop()
+            print(f"\n[I5 - Pipeline] Finalizado. Total de frases/batches transcritos: {len(pipeline.results)}")
+        return
+
+    # 3b. Modo KAFKA: escuta do barramento de eventos (P5)
     if args.kafka:
         from src.kafka_audio_consumer import KafkaAudioConsumer
 

@@ -1,0 +1,213 @@
+"""
+Testes automatizados para o consumidor de Shared Memory do P5 (Componente I5).
+
+Valida:
+1. Parsing do protocolo binário '<II' (tam_json, tam_audio) + JSON + PCM bruto.
+2. Suporte ao formato raw do P5 (frame_id, timestamp_ns, iso, rate, channels).
+3. Suporte ao schema canônico `ods.p5.audio_chunk` (chunk_index, captured_at, sample_format S16LE/F32LE).
+4. Reamostragem (44100 Hz -> 16000 Hz) e conversão estéreo -> mono.
+5. Deduplicação de frames já consumidos e leitura ponta a ponta em POSIX Shared Memory real.
+6. Sobrescrita de `P5_SHM_NAME` por variável de ambiente.
+"""
+
+import os
+import struct
+import sys
+import unittest
+import uuid
+from multiprocessing import shared_memory
+from pathlib import Path
+
+import numpy as np
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.config_loader import load_pipeline_config
+from src.shm_audio_consumer import ShmAudioConsumer, pack_shm_packet
+
+
+class TestShmAudioConsumer(unittest.TestCase):
+    def test_1_parse_e_decodificacao_formato_raw_p5(self):
+        """Valida o formato emitido pelo script P5 (frame_id, timestamp_ns, iso, rate=44100)."""
+        audio_in = (np.sin(np.linspace(0, 10, 1024)) * 16000).astype("<i2")
+        meta = {
+            "frame_id": 42,
+            "timestamp_ns": 1732716190123456789,
+            "iso": "2026-11-27T11:03:10.123456",
+            "rate": 44100,
+            "channels": 1,
+        }
+        packet = pack_shm_packet(meta, audio_in.tobytes())
+
+        consumer = ShmAudioConsumer(target_sample_rate=16000)
+        parsed_meta, raw_audio = consumer.parse_packet(packet)
+        info = consumer.extrair_metadados(parsed_meta)
+
+        self.assertEqual(info["seq_id"], 42)
+        self.assertEqual(info["captured_at"], "2026-11-27T11:03:10.123456")
+        self.assertEqual(info["sample_rate"], 44100)
+        self.assertEqual(info["channels"], 1)
+        self.assertEqual(info["sample_format"], "S16LE")
+
+        decoded, sr = consumer.decodificar_audio(
+            raw_audio,
+            sample_rate=info["sample_rate"],
+            channels=info["channels"],
+            sample_format=info["sample_format"],
+        )
+        self.assertEqual(sr, 16000)
+        self.assertEqual(decoded.dtype, np.float32)
+        # 1024 amostras a 44100 Hz -> ~372 amostras a 16000 Hz
+        self.assertAlmostEqual(len(decoded), round(1024 * 16000 / 44100), delta=2)
+
+    def test_2_parse_e_decodificacao_schema_canonico_ods_p5_audio_chunk(self):
+        """Valida o schema canônico 6c/SIS-2 com S16LE e F32LE."""
+        # S16LE 16 kHz, 20 ms = 320 amostras
+        samples_s16 = (np.ones(320) * 16384).astype("<i2")
+        meta_s16 = {
+            "schema": "ods.p5.audio_chunk",
+            "producer": "P5",
+            "captured_at": "2026-09-23T14:29:59.880Z",
+            "source_id": "mic0",
+            "session_id": "9c2a1f3e-4d5b-4c6a-9e8f-0a1b2c3d4e5f",
+            "payload": {
+                "chunk_index": 144639,
+                "sample_rate": 16000,
+                "channels": 1,
+                "sample_format": "S16LE",
+                "duration_ms": 20,
+            },
+        }
+        consumer = ShmAudioConsumer(target_sample_rate=16000)
+        parsed_meta, raw_audio = consumer.parse_packet(pack_shm_packet(meta_s16, samples_s16.tobytes()))
+        info = consumer.extrair_metadados(parsed_meta)
+
+        self.assertEqual(info["seq_id"], 144639)
+        self.assertEqual(info["captured_at"], "2026-09-23T14:29:59.880Z")
+        self.assertEqual(info["source_id"], "mic0")
+        self.assertEqual(info["sample_format"], "S16LE")
+
+        decoded, sr = consumer.decodificar_audio(
+            raw_audio,
+            sample_rate=info["sample_rate"],
+            channels=info["channels"],
+            sample_format=info["sample_format"],
+        )
+        self.assertEqual(sr, 16000)
+        self.assertEqual(len(decoded), 320)
+        self.assertTrue(np.allclose(decoded, 0.5, atol=1e-3))
+
+        # F32LE estéreo -> mono
+        stereo_f32 = np.array([[0.2, 0.6]] * 320, dtype="<f4").reshape(-1)
+        meta_f32 = {
+            "schema": "ods.p5.audio_chunk",
+            "producer": "P5",
+            "captured_at": "2026-09-23T14:29:59.900Z",
+            "source_id": "mic0",
+            "payload": {
+                "chunk_index": 144640,
+                "sample_rate": 16000,
+                "channels": 2,
+                "sample_format": "F32LE",
+                "duration_ms": 20,
+            },
+        }
+        parsed_meta2, raw_audio2 = consumer.parse_packet(pack_shm_packet(meta_f32, stereo_f32.tobytes()))
+        info2 = consumer.extrair_metadados(parsed_meta2)
+        decoded2, sr2 = consumer.decodificar_audio(
+            raw_audio2,
+            sample_rate=info2["sample_rate"],
+            channels=info2["channels"],
+            sample_format=info2["sample_format"],
+        )
+        self.assertEqual(sr2, 16000)
+        self.assertEqual(len(decoded2), 320)
+        self.assertTrue(np.allclose(decoded2, 0.4, atol=1e-5))
+
+    def test_3_leitura_real_shared_memory_e_deduplicacao(self):
+        """Cria um segmento POSIX SharedMemory real, publica 2 frames e valida leitura + deduplicação."""
+        shm_name = f"test_i5_p5_{uuid.uuid4().hex[:8]}"
+        shm_writer = shared_memory.SharedMemory(name=shm_name, create=True, size=16384)
+        consumer = ShmAudioConsumer(shm_name=shm_name, shm_size=16384, target_sample_rate=16000)
+        try:
+            # Inicialmente zerado -> retorna None
+            shm_writer.buf[:8] = struct.pack("<II", 0, 0)
+            self.assertIsNone(consumer.read_next_chunk())
+
+            # Publica frame 0
+            pcm0 = (np.ones(320) * 8192).astype("<i2").tobytes()
+            meta0 = {
+                "schema": "ods.p5.audio_chunk",
+                "producer": "P5",
+                "captured_at": "2026-11-27T11:00:00.000Z",
+                "source_id": "mic0",
+                "payload": {
+                    "chunk_index": 0,
+                    "sample_rate": 16000,
+                    "channels": 1,
+                    "sample_format": "S16LE",
+                    "duration_ms": 20,
+                },
+            }
+            pkt0 = pack_shm_packet(meta0, pcm0)
+            shm_writer.buf[: len(pkt0)] = pkt0
+
+            res0 = consumer.read_next_chunk()
+            self.assertIsNotNone(res0)
+            audio0, sr0, info0 = res0
+            self.assertEqual(sr0, 16000)
+            self.assertEqual(len(audio0), 320)
+            self.assertEqual(info0["seq_id"], 0)
+            self.assertEqual(info0["captured_at"], "2026-11-27T11:00:00.000Z")
+
+            # Segunda leitura do mesmo frame -> deduplicado (None)
+            self.assertIsNone(consumer.read_next_chunk())
+
+            # Publica frame 1 -> lido normalmente
+            meta1 = dict(meta0)
+            meta1["captured_at"] = "2026-11-27T11:00:00.020Z"
+            meta1["payload"] = dict(meta0["payload"], chunk_index=1)
+            pkt1 = pack_shm_packet(meta1, pcm0)
+            shm_writer.buf[: len(pkt1)] = pkt1
+
+            res1 = consumer.read_next_chunk()
+            self.assertIsNotNone(res1)
+            _, _, info1 = res1
+            self.assertEqual(info1["seq_id"], 1)
+            self.assertEqual(info1["captured_at"], "2026-11-27T11:00:00.020Z")
+        finally:
+            consumer.close()
+            shm_writer.close()
+            try:
+                shm_writer.unlink()
+            except FileNotFoundError:
+                pass
+
+    def test_4_config_shm_por_variavel_de_ambiente(self):
+        """Garante que P5_SHM_NAME e P5_SHM_SIZE sobrescrevem o pipeline_config.yaml."""
+        prev_name = os.environ.get("P5_SHM_NAME")
+        prev_size = os.environ.get("P5_SHM_SIZE")
+        try:
+            os.environ["P5_SHM_NAME"] = "meu_p5_custom"
+            os.environ["P5_SHM_SIZE"] = "32768"
+            cfg = load_pipeline_config()
+            self.assertEqual(cfg["shm"]["name"], "meu_p5_custom")
+            self.assertEqual(cfg["shm"]["size_bytes"], 32768)
+            consumer = ShmAudioConsumer.from_config(cfg)
+            self.assertEqual(consumer.shm_name, "meu_p5_custom")
+            self.assertEqual(consumer.shm_size, 32768)
+        finally:
+            if prev_name is None:
+                os.environ.pop("P5_SHM_NAME", None)
+            else:
+                os.environ["P5_SHM_NAME"] = prev_name
+            if prev_size is None:
+                os.environ.pop("P5_SHM_SIZE", None)
+            else:
+                os.environ["P5_SHM_SIZE"] = prev_size
+
+
+if __name__ == "__main__":
+    unittest.main()

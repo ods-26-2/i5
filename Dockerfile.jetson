@@ -11,6 +11,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app \
     P2_ENGINE_DIR=/opt/ods/engines \
+    P5_INPUT_MODE=shm \
+    P5_SHM_NAME=jetson_audio_stream_raw \
     KAFKA_BOOTSTRAP_SERVERS=34.66.235.91:9093
 
 # 1. Dependências do sistema: libsndfile, librdkafka, ffmpeg, curl e build tools
