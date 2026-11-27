@@ -1,21 +1,25 @@
 # ==============================================================================
-# Dockerfile.jetson: Componente I5 Otimizado para NVIDIA Jetson (Orin / Nano)
-# Arquitetura: ARM64 (aarch64) com TensorRT Nativo e SEM dependência de PyTorch
+# Dockerfile.jetson: Componente I5 Otimizado para NVIDIA Jetson (Orin Nano)
+# Arquitetura: ARM64 (aarch64) com TensorRT 10.3 + Biblioteca Oficial P2 (SIS-1)
 # ==============================================================================
 
-# Imagem base oficial NVIDIA TensorRT Runtime (ultra-leve, sem PyTorch)
+# Imagem base oficial NVIDIA TensorRT Runtime (mesma base do I1 na Jetson)
 FROM nvcr.io/nvidia/l4t-tensorrt:r10.3.0-runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONPATH=/app
+    PYTHONPATH=/app \
+    P2_ENGINE_DIR=/opt/ods/engines \
+    KAFKA_BOOTSTRAP_SERVERS=34.66.235.91:9093
 
-# 1. Dependências do sistema: ALSA, PulseAudio, compilação, ffmpeg, python3-pip e librdkafka
+# 1. Dependências do sistema: libsndfile, librdkafka, ffmpeg, curl e build tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-pip \
     python3-dev \
     build-essential \
+    curl \
+    libsndfile1 \
     librdkafka-dev \
     alsa-utils \
     pulseaudio-utils \
@@ -25,17 +29,29 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# 2. Instalação das dependências Python leves (sem PyTorch/Transformers)
+# 2. Dependências Python com versões fixadas (compatíveis com p2 / numpy<2, sem PyTorch)
 COPY requirements.txt .
 RUN pip3 install --no-cache-dir --upgrade pip && \
     pip3 install --no-cache-dir -r requirements.txt
 
-# 3. Cópia do código-fonte e scripts
+# 3. Biblioteca oficial P2 (SIS-1) com suporte a Whisper TensorRT (v0.2.0a3)
+ARG P2_WHEEL_URL="https://github.com/ods-26-2/p2/releases/download/v0.2.0a3/p2-0.2.0a3-py3-none-any.whl"
+RUN pip3 install --no-cache-dir "p2[trt] @ ${P2_WHEEL_URL}"
+
+# 4. Cópia do código-fonte e scripts
 COPY . .
 
-# 4. Permissões de execução
+# 5. Tokenizer do Whisper-small (usado pelo WhisperBridge em src/whisper_example.py)
+RUN mkdir -p /app/models && \
+    if [ ! -f /app/models/whisper-tokenizer.json ]; then \
+        curl -fL --retry 5 -o /app/models/whisper-tokenizer.json \
+            "https://huggingface.co/onnx-community/whisper-small/resolve/main/tokenizer.json" && \
+        echo "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566  /app/models/whisper-tokenizer.json" | sha256sum -c -; \
+    fi
+
+# 6. Permissões de execução
 RUN chmod +x run.sh scripts/*.sh
 
-# Ponto de entrada padrão
+# Ponto de entrada padrão (Cenário 1: Kafka P5 -> VAD/KWS -> P2 TensorRT -> Kafka A7)
 ENTRYPOINT ["./run.sh"]
 CMD ["1"]

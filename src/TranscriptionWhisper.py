@@ -52,11 +52,12 @@ except ImportError:
     )
 
 try:
-    from src.whisper_example import WhisperBridge
+    from src.whisper_example import HAS_OFFICIAL_P2, WhisperBridge
 except ImportError:
     try:
-        from whisper_example import WhisperBridge
+        from whisper_example import HAS_OFFICIAL_P2, WhisperBridge
     except ImportError:
+        HAS_OFFICIAL_P2 = False
         WhisperBridge = None
 
 warnings.filterwarnings("ignore", category=UserWarning)
@@ -85,24 +86,30 @@ class TranscritorWhisper:
         """
         self.engine_ref = model_name
         self.device = device
+        self.language = language or "portuguese"
+        self.task = task or "transcribe"
+        self.options = dict(options or {})
+        if torch_dtype and "torch_dtype" not in self.options:
+            self.options["torch_dtype"] = torch_dtype
+        self.options.setdefault("device", self.device)
+
         if p2_module is not None:
             if isinstance(p2_module, type):
                 self.p2 = p2_module()
             else:
                 self.p2 = p2_module
-        else:
-            self.p2 = default_p2_runtime
-        self.options = dict(options or {})
-        if torch_dtype and "torch_dtype" not in self.options:
-            self.options["torch_dtype"] = torch_dtype
-        self.options.setdefault("device", self.device)
-        # Habilita por padrão o fallback local do Whisper dentro do p2_runtime
-        # quando rodando localmente sem um spy/mock injetado.
-        if p2_module is None:
-            self.options.setdefault(
-                "use_local_whisper",
-                os.getenv("P2_USE_LOCAL_WHISPER", "1") != "0",
+        elif HAS_OFFICIAL_P2 and WhisperBridge is not None:
+            # Produção / Jetson: usa a biblioteca oficial P2 (SIS-1) via WhisperBridge
+            self.p2 = WhisperBridge(language=self.language)
+            print(
+                f"[I5 - P2] Usando biblioteca oficial P2 (SIS-1) via WhisperBridge "
+                f"(encoder='{self.p2._encoder_ref}', decoder='{self.p2._decoder_ref}', lang='{self.p2._language}')"
             )
+        else:
+            # Desenvolvimento local sem pacote 'p2': exige backend real Whisper (PyTorch/Transformers).
+            # Se nenhum backend real estiver instalado, p2_runtime.load() falhará explicitamente.
+            self.p2 = default_p2_runtime
+            self.options.setdefault("use_local_whisper", True)
 
         # 1. Carrega o engine na GPU via interface fechada P2: load(engine_ref, options)
         self.handle: Optional[Any] = self.p2.load(self.engine_ref, self.options)
@@ -117,10 +124,6 @@ class TranscritorWhisper:
             self.artifact_version: str = str(getattr(self.engine_info, "engine_version"))
         else:
             self.artifact_version: str = str(self.engine_ref)
-
-        # Configuração de idioma e tarefa
-        self.language = language or "portuguese"
-        self.task = task or "transcribe"
 
         self.nlp = None
         if spacy is not None:
@@ -171,7 +174,12 @@ class TranscritorWhisper:
 
         # Consulta info(handle) para garantir a versão exata do artefato carregado
         info_atual = self.obter_info_engine()
-        artifact_version = str(info_atual.get("engine_version", self.artifact_version))
+        if isinstance(info_atual, dict):
+            artifact_version = str(info_atual.get("engine_version", self.artifact_version))
+        elif hasattr(info_atual, "engine_version"):
+            artifact_version = str(getattr(info_atual, "engine_version"))
+        else:
+            artifact_version = self.artifact_version
 
         # Executa a inferência acelerada na GPU via P2: infer(handle, input)
         resultado_infer, metricas_p2 = self.p2.infer(self.handle, audio_array)

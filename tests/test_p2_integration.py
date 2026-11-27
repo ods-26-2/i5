@@ -202,10 +202,18 @@ class TestP2GPUAccelerationAcceptance(unittest.TestCase):
             )
         self.assertEqual(ctx_oom.exception.code, OUT_OF_MEMORY)
 
-        # 4. Ciclo normal com medição de latência, memória e liberação de handle
+        # 4. Ciclo normal com backend explícito, medição de latência, memória e liberação de handle
         handle = p2_runtime.load(
             "whisper-small-trt-fp16:1.2.0",
-            options={"memory_budget_mb": 1024.0, "required_memory_mb": 450.0},
+            options={
+                "memory_budget_mb": 1024.0,
+                "required_memory_mb": 450.0,
+                "backend_callable": lambda _audio: {
+                    "text": "Quero um café espresso",
+                    "confidence": 0.91,
+                    "token_probs": [0.91],
+                },
+            },
         )
         try:
             meta = p2_runtime.info(handle)
@@ -223,7 +231,7 @@ class TestP2GPUAccelerationAcceptance(unittest.TestCase):
             # Inferência válida retorna (output, {latency_ms, gpu_memory_mb})
             audio = _make_audio(16000, 0.15)
             out, metrics = p2_runtime.infer(handle, audio)
-            self.assertIn("text", out)
+            self.assertEqual(out["text"], "Quero um café espresso")
             self.assertIn("latency_ms", metrics)
             self.assertIn("gpu_memory_mb", metrics)
             self.assertEqual(metrics["gpu_memory_mb"], 450.0)
@@ -234,6 +242,41 @@ class TestP2GPUAccelerationAcceptance(unittest.TestCase):
         with self.assertRaises(P2RuntimeError) as ctx_rel:
             p2_runtime.info(handle)
         self.assertEqual(ctx_rel.exception.code, RUNTIME_ERROR)
+
+    def test_criterio_5_sem_backend_real_falha_em_vez_de_texto_fixo(self):
+        """
+        VER-4: Quando nenhum backend real carrega, o runtime deve falhar explicitamente
+        com P2RuntimeError(RUNTIME_ERROR) em vez de devolver texto fixo/fictício.
+        """
+        handle = p2_runtime.load(
+            "whisper-small-trt-fp16:1.2.0",
+            options={"memory_budget_mb": 1024.0, "required_memory_mb": 200.0},
+        )
+        try:
+            with self.assertRaises(P2RuntimeError) as ctx:
+                p2_runtime.infer(handle, _make_audio(16000, 0.2))
+            self.assertEqual(ctx.exception.code, RUNTIME_ERROR)
+        finally:
+            p2_runtime.release(handle)
+
+    def test_criterio_6_broker_kafka_configuravel_por_variavel_de_ambiente(self):
+        """
+        VER-4: A variável de ambiente KAFKA_BOOTSTRAP_SERVERS deve sobrescrever o
+        broker configurado no pipeline_config.yaml.
+        """
+        import os
+        from src.config_loader import load_pipeline_config
+
+        anterior = os.environ.get("KAFKA_BOOTSTRAP_SERVERS")
+        try:
+            os.environ["KAFKA_BOOTSTRAP_SERVERS"] = "10.0.0.42:9092"
+            cfg = load_pipeline_config()
+            self.assertEqual(cfg["kafka"]["bootstrap_servers"], "10.0.0.42:9092")
+        finally:
+            if anterior is None:
+                os.environ.pop("KAFKA_BOOTSTRAP_SERVERS", None)
+            else:
+                os.environ["KAFKA_BOOTSTRAP_SERVERS"] = anterior
 
     def test_criterio_4_whisper_bridge_oficial_p2(self):
         """

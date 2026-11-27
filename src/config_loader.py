@@ -6,6 +6,7 @@ Gerencia a leitura do arquivo YAML com fallback seguro e fusão de parâmetros C
 from pathlib import Path
 from typing import Any, Dict, Optional
 import copy
+import os
 import yaml
 
 CURRENT_DIR = Path(__file__).resolve().parent
@@ -99,5 +100,16 @@ def load_pipeline_config(config_path: Optional[str] = None) -> Dict[str, Any]:
             config["_config_file"] = None
     else:
         config["_config_file"] = None
+
+    # Variáveis de ambiente sobrescrevem o YAML (env > YAML > default)
+    env_broker = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "").strip()
+    if env_broker:
+        config.setdefault("kafka", {})["bootstrap_servers"] = env_broker
+    env_topic_in = os.getenv("KAFKA_TOPIC_INPUT", "").strip()
+    if env_topic_in:
+        config.setdefault("kafka", {})["topic_input"] = env_topic_in
+    env_group_id = os.getenv("KAFKA_GROUP_ID", "").strip()
+    if env_group_id:
+        config.setdefault("kafka", {})["group_id"] = env_group_id
 
     return config

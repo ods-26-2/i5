@@ -639,7 +639,7 @@ def main():
     # 1. Carrega configuração do YAML
     config = load_pipeline_config(args.config)
 
-    # 2. Aplica overrides da CLI (CLI > YAML)
+    # 2. Aplica overrides da CLI (CLI > env > YAML)
     if args.threshold is not None:
         config["vad"]["speech_threshold"] = args.threshold
     if args.silence_threshold_ms is not None:
@@ -658,33 +658,17 @@ def main():
         config["preprocessor"]["apply_noise_filter"] = False
     if args.no_save_json:
         config["output"]["save_json"] = False
+    if args.kafka_broker:
+        config.setdefault("kafka", {})["bootstrap_servers"] = args.kafka_broker
 
-    pipeline = RealtimeSpeechPipeline(config=config)
+    resolved_broker = (
+        args.kafka_broker
+        or os.getenv("KAFKA_BOOTSTRAP_SERVERS", "").strip()
+        or config.get("kafka", {}).get("bootstrap_servers", "34.66.235.91:9093")
+    )
+    config.setdefault("kafka", {})["bootstrap_servers"] = resolved_broker
 
-    # 3. Modo KAFKA: escuta do barramento de eventos (P5)
-    if args.kafka:
-        from src.kafka_audio_consumer import KafkaAudioConsumer
-
-        kafka_cfg = config.get("kafka", {})
-        print(f"\n=======================================================")
-        print(f"   Iniciando Pipeline I5 via KAFKA (Streaming P5)")
-        print(f"   Broker: {kafka_cfg.get('bootstrap_servers')}")
-        print(f"   Tópico: {kafka_cfg.get('topic_input')}")
-        print(f"   Group ID: {kafka_cfg.get('group_id')}")
-        print(f"   VAD Speech Threshold: {config['vad'].get('speech_threshold')}")
-        print(f"=======================================================\n")
-
-        pipeline.start()
-        consumer = KafkaAudioConsumer.from_config(config=config)
-        try:
-            consumer.listen_and_feed(pipeline)
-        finally:
-            pipeline.flush()
-            pipeline.stop()
-            print(f"\n[I5 - Pipeline] Finalizado. Total de frases/batches transcritos: {len(pipeline.results)}")
-        return
-
-    # Modo Replay de JSON já existente no I5
+    # Modo Replay de JSON já existente no I5 (não precisa carregar o modelo ASR)
     if args.replay_json:
         caminho_json = Path(args.replay_json)
         if not caminho_json.exists():
@@ -697,7 +681,7 @@ def main():
             dados = json.load(f)
 
         pub = TranscriptKafkaPublisher(
-            bootstrap_servers=args.kafka_broker,
+            bootstrap_servers=resolved_broker,
             topic=args.kafka_topic or "ods.i5.transcript",
         )
         print(f"\n[I5 - Replay] Enviando {caminho_json.name} para o Kafka ({pub.bootstrap_servers} -> {pub.topic})...")
@@ -736,6 +720,47 @@ def main():
         print(f"[I5 - Replay] Sucesso! Texto: \"{texto}\" (conf: {conf})\n")
         return
 
+    kafka_pub = None
+    if args.publish_kafka:
+        kafka_pub = TranscriptKafkaPublisher(
+            bootstrap_servers=resolved_broker,
+            topic=args.kafka_topic,
+        )
+        print(f"[I5 - Kafka] Publicando em {kafka_pub.bootstrap_servers} -> Tópico: {kafka_pub.topic}")
+
+    wake_words_list = [w.strip() for w in args.wake_words.split(",") if w.strip()]
+
+    # 3. Modo KAFKA: escuta do barramento de eventos (P5)
+    if args.kafka:
+        from src.kafka_audio_consumer import KafkaAudioConsumer
+
+        pipeline = RealtimeSpeechPipeline(
+            config=config,
+            origem=args.origem,
+            kafka_publisher=kafka_pub,
+            enable_wake_word=args.wake_word,
+            wake_words=wake_words_list,
+        )
+
+        kafka_cfg = config.get("kafka", {})
+        print(f"\n=======================================================")
+        print(f"   Iniciando Pipeline I5 via KAFKA (Streaming P5)")
+        print(f"   Broker: {kafka_cfg.get('bootstrap_servers')}")
+        print(f"   Tópico: {kafka_cfg.get('topic_input')}")
+        print(f"   Group ID: {kafka_cfg.get('group_id')}")
+        print(f"   VAD Speech Threshold: {config['vad'].get('speech_threshold')}")
+        print(f"=======================================================\n")
+
+        pipeline.start()
+        consumer = KafkaAudioConsumer.from_config(config=config)
+        try:
+            consumer.listen_and_feed(pipeline)
+        finally:
+            pipeline.flush()
+            pipeline.stop()
+            print(f"\n[I5 - Pipeline] Finalizado. Total de frases/batches transcritos: {len(pipeline.results)}")
+        return
+
     # 4. Modo Local/Arquivo
     audio_file = Path(args.audio_path)
     if not audio_file.exists():
@@ -745,16 +770,6 @@ def main():
     sample_rate = config["audio"].get("sample_rate", 16000)
     chunk_ms = config["audio"].get("chunk_duration_ms", 100)
     simulate_realtime = config["audio"].get("simulate_realtime", False)
-
-    kafka_pub = None
-    if args.publish_kafka:
-        kafka_pub = TranscriptKafkaPublisher(
-            bootstrap_servers=args.kafka_broker,
-            topic=args.kafka_topic,
-        )
-        print(f"[I5 - Kafka] Publicando em {kafka_pub.bootstrap_servers} -> Tópico: {kafka_pub.topic}")
-
-    wake_words_list = [w.strip() for w in args.wake_words.split(",") if w.strip()]
 
     print(f"\n=======================================================")
     print(f"   Iniciando Pipeline I5: VAD Contínuo + KWS + Whisper")

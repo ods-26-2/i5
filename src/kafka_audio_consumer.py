@@ -7,13 +7,15 @@ valida o envelope canônico B1/B2 e extrai a base temporal captured_at.
 import base64
 import json
 import logging
+import math
+import os
 import signal
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-import librosa
 import numpy as np
+import scipy.signal
 from confluent_kafka import Consumer, KafkaError, KafkaException
 
 CURRENT_DIR = Path(__file__).resolve().parent
@@ -47,7 +49,7 @@ class KafkaAudioConsumer:
 
     def __init__(
         self,
-        bootstrap_servers: str = "34.66.235.91:9093",
+        bootstrap_servers: Optional[str] = None,
         group_id: str = "i5-transcritor",
         topic: str = "ods.p5.audio_chunk",
         auto_offset_reset: str = "latest",
@@ -55,7 +57,10 @@ class KafkaAudioConsumer:
         enable_auto_commit: bool = True,
         target_sample_rate: int = 16000,
     ):
-        self.bootstrap_servers = bootstrap_servers
+        self.bootstrap_servers = (
+            bootstrap_servers
+            or os.getenv("KAFKA_BOOTSTRAP_SERVERS", "34.66.235.91:9093")
+        ).strip()
         self.group_id = group_id
         self.topic = topic
         self.poll_timeout_s = poll_timeout_s
@@ -91,7 +96,8 @@ class KafkaAudioConsumer:
         audio_cfg = config.get("audio", {})
 
         return cls(
-            bootstrap_servers=kafka_cfg.get("bootstrap_servers", "34.66.235.91:9093"),
+            bootstrap_servers=os.getenv("KAFKA_BOOTSTRAP_SERVERS", "").strip()
+            or kafka_cfg.get("bootstrap_servers", "34.66.235.91:9093"),
             group_id=kafka_cfg.get("group_id", "i5-transcritor"),
             topic=kafka_cfg.get("topic_input", "ods.p5.audio_chunk"),
             auto_offset_reset=kafka_cfg.get("auto_offset_reset", "latest"),
@@ -168,9 +174,10 @@ class KafkaAudioConsumer:
 
         # Reamostragem se o P5 transmitir em taxa diferente de 16kHz
         if sample_rate != self.target_sample_rate and len(audio_arr) > 0:
-            audio_arr = librosa.resample(
-                audio_arr, orig_sr=sample_rate, target_sr=self.target_sample_rate
-            )
+            divisor = math.gcd(int(sample_rate), int(self.target_sample_rate))
+            up = int(self.target_sample_rate) // divisor
+            down = int(sample_rate) // divisor
+            audio_arr = scipy.signal.resample_poly(audio_arr, up, down)
             sample_rate = self.target_sample_rate
 
         return audio_arr.astype(np.float32), sample_rate

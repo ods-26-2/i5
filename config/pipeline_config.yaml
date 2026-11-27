@@ -9,8 +9,9 @@ audio:
   simulate_realtime: false        # Se verdadeiro, insere pausas proporcionais de microfone
 
 # Conexão com o barramento Kafka (Transporte de Eventos B2 - P5)
+# Nota: A variável de ambiente KAFKA_BOOTSTRAP_SERVERS sobrescreve bootstrap_servers.
 kafka:
-  bootstrap_servers: "34.66.235.91:9093" # Endereço do broker (Google Cloud / Local)
+  bootstrap_servers: "34.66.235.91:9093" # Padrão caso KAFKA_BOOTSTRAP_SERVERS não esteja definida
   group_id: "i5-transcritor"             # Identificador exclusivo do consumidor I5
   topic_input: "ods.p5.audio_chunk"      # Tópico de áudio contínuo emitido por P5
   auto_offset_reset: "latest"            # "latest" para tempo real, "earliest" para replay

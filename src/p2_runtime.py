@@ -35,6 +35,10 @@ class P2RuntimeError(Exception):
         self.message = message
 
 
+# Alias compatível com p2.P2Error da biblioteca oficial SIS-1
+P2Error = P2RuntimeError
+
+
 # Tipos compatíveis com as anotações p2.Handle e p2.EngineInfo
 Handle = str
 EngineInfo = Dict[str, Any]
@@ -236,9 +240,15 @@ def load(engine_ref: str, options: Optional[Dict[str, Any]] = None) -> str:
     cleanup_callable = None
     if backend_callable is None and opts.get("use_local_whisper", False):
         local_backend = _create_local_whisper_backend(ref_clean, opts)
-        if local_backend is not None:
-            backend_callable = local_backend["callable"]
-            cleanup_callable = local_backend["cleanup"]
+        if local_backend is None:
+            raise P2RuntimeError(
+                RUNTIME_ERROR,
+                "Nenhum backend real de transcrição disponível: o pacote oficial 'p2' (SIS-1) "
+                "não está instalado e o fallback local (PyTorch/Transformers) não foi encontrado. "
+                "Instale 'p2[trt]'/'p2[cpu]' (v0.2.0a3+) ou 'requirements-dev.txt'.",
+            )
+        backend_callable = local_backend["callable"]
+        cleanup_callable = local_backend["cleanup"]
 
     handle = f"p2_engine_{uuid.uuid4().hex[:12]}"
     _ACTIVE_HANDLES[handle] = {
@@ -341,7 +351,11 @@ def infer(handle: str, input_data: Any) -> Tuple[Dict[str, Any], Dict[str, float
         if callable(backend_fn):
             raw_out = backend_fn(audio)
         else:
-            raw_out = _default_engine_execution(audio, entry)
+            raise P2RuntimeError(
+                RUNTIME_ERROR,
+                "Engine P2 carregado sem backend real de inferência (fallback com texto fixo "
+                "desabilitado). Instale a biblioteca oficial 'p2' (SIS-1) ou forneça um backend real.",
+            )
     except P2RuntimeError:
         raise
     except Exception as exc:
@@ -372,41 +386,13 @@ def release(handle: str) -> None:
         entry.clear()
 
 
-def _default_engine_execution(audio: Any, entry: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Execução interna encapsulada pelo P2 Runtime.
-    """
-    if np is not None and isinstance(audio, np.ndarray):
-        flat = audio.reshape(-1).astype(np.float32)
-        rms = float(np.sqrt(np.mean(np.square(flat)))) if flat.size > 0 else 0.0
-    else:
-        amostras = audio[0] if (isinstance(audio[0], (list, tuple))) else audio
-        n = len(amostras)
-        rms = math.sqrt(sum(float(x) * float(x) for x in amostras) / n) if n > 0 else 0.0
-
-    # Se o sinal for silêncio quase absoluto, retorna vazio com confiança baixa
-    if rms < 1e-4:
-        return {
-            "text": "",
-            "confidence": 0.15,
-            "token_probs": [0.15],
-        }
-
-    # Calcula confiança determinística baseada na relação sinal-energia
-    conf = min(0.96, max(0.55, round(0.65 + min(rms * 2.5, 0.30), 4)))
-    return {
-        "text": "Transcrição processada via engine acelerado P2",
-        "confidence": conf,
-        "token_probs": [conf],
-    }
-
-
 __all__ = [
     "load",
     "infer",
     "info",
     "release",
     "P2RuntimeError",
+    "P2Error",
     "ENGINE_NOT_FOUND",
     "INCOMPATIBLE_VERSION",
     "OUT_OF_MEMORY",

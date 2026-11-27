@@ -1,6 +1,7 @@
 import argparse
 import json
 import logging
+import os
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -12,7 +13,9 @@ import numpy as np
 
 try:
     import p2
+    HAS_OFFICIAL_P2 = True
 except ImportError:
+    HAS_OFFICIAL_P2 = False
     try:
         from src import p2_runtime as p2
     except ImportError:
@@ -70,19 +73,43 @@ class BridgeHandle:
     memory_mb: float
 
 
+_LANGUAGE_ALIASES: Final = {
+    "portuguese": "pt",
+    "portugues": "pt",
+    "pt-br": "pt",
+    "pt_br": "pt",
+    "english": "en",
+    "en-us": "en",
+    "spanish": "es",
+}
+
+
+def _normalize_language(language: str) -> str:
+    clean = (language or DEFAULT_LANGUAGE).strip().lower()
+    return _LANGUAGE_ALIASES.get(clean, clean)
+
+
 class WhisperBridge:
     def __init__(
         self,
         *,
-        encoder_ref: str = DEFAULT_ENCODER,
-        decoder_ref: str = DEFAULT_DECODER,
-        tokenizer_path: Path = DEFAULT_TOKENIZER,
+        encoder_ref: str | None = None,
+        decoder_ref: str | None = None,
+        tokenizer_path: Path | None = None,
         language: str = DEFAULT_LANGUAGE,
     ) -> None:
-        self._encoder_ref = encoder_ref
-        self._decoder_ref = decoder_ref
-        self._tokenizer: Tokenizer = read_tokenizer(tokenizer_path)
-        self._language = language
+        if not HAS_OFFICIAL_P2:
+            raise RuntimeError(
+                "Pacote oficial 'p2' (SIS-1) não instalado. "
+                "Instale o wheel p2[trt] ou p2[cpu] (v0.2.0a3+)."
+            )
+        self._encoder_ref = encoder_ref or os.getenv("P2_WHISPER_ENCODER", DEFAULT_ENCODER)
+        self._decoder_ref = decoder_ref or os.getenv("P2_WHISPER_DECODER", DEFAULT_DECODER)
+        resolved_tok = tokenizer_path or Path(
+            os.getenv("P2_WHISPER_TOKENIZER", str(DEFAULT_TOKENIZER))
+        )
+        self._tokenizer: Tokenizer = read_tokenizer(resolved_tok)
+        self._language = _normalize_language(language)
 
     def load(
         self, engine_ref: str = "", options: Mapping[str, object] | None = None

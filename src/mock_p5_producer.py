@@ -8,6 +8,7 @@ import argparse
 import base64
 import datetime
 import json
+import os
 import sys
 import time
 import uuid
@@ -146,7 +147,11 @@ def main():
     config = load_pipeline_config(args.config)
     kafka_cfg = config.get("kafka", {})
 
-    broker = args.broker or kafka_cfg.get("bootstrap_servers", "34.66.235.91:9093")
+    broker = (
+        args.broker
+        or os.getenv("KAFKA_BOOTSTRAP_SERVERS", "").strip()
+        or kafka_cfg.get("bootstrap_servers", "34.66.235.91:9093")
+    )
     topic = args.topic or kafka_cfg.get("topic_input", "ods.p5.audio_chunk")
 
     publish_mock_p5_audio(
