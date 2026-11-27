@@ -75,19 +75,27 @@ O I5 é 100% conteinerizado com suporte nativo a GPU NVIDIA, áudio ALSA e comun
 
 ---
 
-### 3.3. Execução na NVIDIA Jetson (ARM64 / JetPack)
+### 3.3. Execução na NVIDIA Jetson (ARM64 / JetPack 6 / TensorRT 10.3 — Sem PyTorch)
 
-Na Jetson, utilize a imagem otimizada para arquitetura Tegra (`Dockerfile.jetson`):
+> **Guia completo passo a passo para o time SIS-1 (P2/P3):** consulte **[README_JETSON.md](README_JETSON.md)**.
 
-1. **Construir a imagem para Jetson:**
-   ```bash
-   docker compose --profile jetson build ods-i5-jetson
-   ```
+Na Jetson, utilize o `Dockerfile.jetson` (base `nvcr.io/nvidia/l4t-tensorrt:r10.3.0-runtime`, **sem PyTorch**, com wheel oficial `p2[trt]` `v0.2.0a3` e leitura do P5 via Shared Memory `/dev/shm/jetson_audio_stream_raw`):
 
-2. **Iniciar o container com runtime NVIDIA:**
-   ```bash
-   docker compose --profile jetson run --rm -it ods-i5-jetson
-   ```
+```bash
+# 1. Build da imagem Jetson (sem PyTorch)
+docker build -f Dockerfile.jetson -t ods-i5-jetson .
+
+# 2. Subir o container com GPU (P2), Shared Memory (P5) e broker Kafka via env var
+docker run -d --name ods-i5 \
+  --runtime nvidia \
+  --network host \
+  --ipc=host \
+  -v /opt/ods/engines:/opt/ods/engines:ro \
+  -e P2_ENGINE_DIR=/opt/ods/engines \
+  -e P5_SHM_NAME=jetson_audio_stream_raw \
+  -e KAFKA_BOOTSTRAP_SERVERS="<HOST_KAFKA>:<PORTA>" \
+  ods-i5-jetson
+```
 
 ---
 
