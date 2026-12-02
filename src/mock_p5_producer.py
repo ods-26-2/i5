@@ -15,7 +15,6 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-import librosa
 import numpy as np
 from confluent_kafka import Producer
 
@@ -25,6 +24,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.config_loader import load_pipeline_config
+from src.pipeline import carregar_audio_16k
 
 
 def publish_mock_p5_audio(
@@ -42,8 +42,8 @@ def publish_mock_p5_audio(
     if not file_p.exists():
         raise FileNotFoundError(f"Arquivo não encontrado: {audio_path}")
 
-    print(f"[P5 Mock] Lendo e reamostrando áudio de '{file_p.name}' a 16kHz mono...")
-    data, sr = librosa.load(str(file_p), sr=16000, mono=True)
+    print(f"[P5 Mock] Lendo e reamostrando áudio de '{file_p.name}' a 16kHz mono (soundfile/ffmpeg)...")
+    data, sr = carregar_audio_16k(str(file_p), target_sample_rate=16000)
     total_samples = len(data)
     chunk_samples = int(sr * (chunk_ms / 1000.0))
 
@@ -56,6 +56,7 @@ def publish_mock_p5_audio(
 
     print(f"[P5 Mock] Transmitindo para tópico '{topic}' (chunks de {chunk_ms}ms)...")
     chunk_idx = 0
+    session_id = str(uuid.uuid4())
     start_capture_dt = datetime.datetime.now(datetime.timezone.utc)
 
     try:
@@ -64,31 +65,36 @@ def publish_mock_p5_audio(
             if len(chunk) == 0:
                 break
 
-            # Calcula o timestamp de captura exato deste chunk (tempo real ou relativo)
+            # Calcula o timestamp de captura exato deste chunk (ISO 8601 UTC com 'Z')
             chunk_time_offset = offset / sr
             captured_dt = start_capture_dt + datetime.timedelta(seconds=chunk_time_offset)
-            captured_at_iso = captured_dt.isoformat()
+            captured_at_iso = captured_dt.isoformat().replace("+00:00", "Z")
+            published_at_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
-            # Converte float32 [-1.0, 1.0] para PCM 16-bit com sinal
-            int16_chunk = (chunk * 32767.0).astype(np.int16)
+            # Converte float32 [-1.0, 1.0] para PCM 16-bit com sinal (S16LE)
+            int16_chunk = (chunk * 32767.0).astype("<i2")
             b64_audio = base64.b64encode(int16_chunk.tobytes()).decode("utf-8")
 
-            # Monta o envelope canônico B1/B2
+            # Envelope canônico B1/B2 6c (EV-SINAL + ods.p5.audio_chunk)
             evento = {
-                "message_id": str(uuid.uuid4()),
                 "message_type": "event",
+                "message_id": str(uuid.uuid4()),
                 "schema": "ods.p5.audio_chunk",
                 "schema_version": "1.0",
                 "producer": "P5",
-                "occurred_at": captured_at_iso,
+                "published_at": published_at_iso,
+                "captured_at": captured_at_iso,
+                "source_id": "mic0",
+                "session_id": session_id,
+                "sequence": chunk_idx,
+                "artifact_version": "p5-mock-1.0.0",
                 "payload": {
-                    "captured_at": captured_at_iso,
-                    "audio_data": b64_audio,
-                    "sample_rate": sr,
-                    "dtype": "int16",
-                    "channels": 1,
                     "chunk_index": chunk_idx,
-                    "num_samples": len(chunk),
+                    "sample_rate": sr,
+                    "channels": 1,
+                    "sample_format": "S16LE",
+                    "duration_ms": int(round(len(chunk) * 1000.0 / sr)),
+                    "audio_data": b64_audio,
                 },
             }
 

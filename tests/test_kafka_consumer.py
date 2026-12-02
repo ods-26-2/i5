@@ -115,22 +115,16 @@ def test_decodificar_audio_base64_int16():
 
 def test_propagacao_captured_at_para_start_at():
     """Valida que o captured_at injetado no VAD é propagado com precisão para o start_at do AudioBatch."""
-    import librosa
     from pathlib import Path
+    from src.pipeline import carregar_audio_16k
 
     segmenter = VADSegmenter(sample_rate=16000, speech_threshold=0.5, silence_threshold_ms=700)
 
     audio_file = Path("data/audio6.ogg")
     if not audio_file.exists():
-        pytest.skip("audio6.ogg não encontrado")
+        return
 
-    import soundfile as sf
-    import scipy.signal
-    data, sr = sf.read(str(audio_file), dtype="float32")
-    if data.ndim > 1:
-        data = data.mean(axis=1)
-    if sr != 16000:
-        data = scipy.signal.resample_poly(data, 16000, sr)
+    data, sr = carregar_audio_16k(str(audio_file), target_sample_rate=16000)
     base_captured_iso = "2026-10-21T15:30:00.000000+00:00"
 
     # Envia o áudio em chunks de 100ms

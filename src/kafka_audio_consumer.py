@@ -34,7 +34,6 @@ CAMPOS_OBRIGATORIOS_ENVELOPE = [
     "schema",
     "schema_version",
     "producer",
-    "occurred_at",
     "payload",
 ]
 
@@ -113,10 +112,13 @@ class KafkaAudioConsumer:
         if not isinstance(evento, dict):
             return False, "Mensagem desserializada não é um dicionário/objeto JSON"
 
-        # 1. Checagem de campos obrigatórios
+        # 1. Checagem de campos obrigatórios (suporta contrato 6c EV-SINAL e legado)
         for campo in CAMPOS_OBRIGATORIOS_ENVELOPE:
             if campo not in evento:
                 return False, f"Campo obrigatório ausente no envelope: '{campo}'"
+
+        if not any(k in evento for k in ("published_at", "captured_at", "occurred_at")):
+            return False, "Campo temporal obrigatório ausente no envelope ('published_at'/'captured_at'/'occurred_at')"
 
         # 2. Schema esperado e versão suportada
         schema = evento.get("schema")
@@ -151,17 +153,19 @@ class KafkaAudioConsumer:
                 raw_val = payload[k]
                 break
 
-        dtype_str = str(payload.get("dtype", "int16")).lower()
+        dtype_str = str(
+            payload.get("sample_format") or payload.get("dtype", "S16LE")
+        ).lower()
         sample_rate = int(payload.get("sample_rate", self.target_sample_rate))
 
         if isinstance(raw_val, str):
             # String codificada em Base64
             byte_data = base64.b64decode(raw_val)
-            if "float32" in dtype_str:
-                audio_arr = np.frombuffer(byte_data, dtype=np.float32)
+            if "f32" in dtype_str or "float32" in dtype_str:
+                audio_arr = np.frombuffer(byte_data, dtype="<f4")
             else:
-                # Default PCM 16-bit com sinal
-                int16_arr = np.frombuffer(byte_data, dtype=np.int16)
+                # Default PCM 16-bit com sinal (S16LE)
+                int16_arr = np.frombuffer(byte_data, dtype="<i2")
                 audio_arr = int16_arr.astype(np.float32) / 32768.0
 
         elif isinstance(raw_val, (list, tuple)):
@@ -187,7 +191,12 @@ class KafkaAudioConsumer:
         Extrai o timestamp de captura original (captured_at) com fallback para occurred_at.
         """
         payload = evento.get("payload", {})
-        captured_at = payload.get("captured_at") or evento.get("occurred_at")
+        captured_at = (
+            evento.get("captured_at")
+            or payload.get("captured_at")
+            or evento.get("published_at")
+            or evento.get("occurred_at")
+        )
         return str(captured_at)
 
     def listen_and_feed(self, pipeline, max_messages: Optional[int] = None):

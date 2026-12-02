@@ -369,7 +369,11 @@ if __name__ == "__main__":
     caminho_audio = args.audio
 
     try:
-        audio_real, sr = librosa.load(caminho_audio, sr=16000)
+        try:
+            from src.pipeline import carregar_audio_16k
+        except ImportError:
+            from pipeline import carregar_audio_16k
+        audio_real, sr = carregar_audio_16k(caminho_audio, target_sample_rate=16000)
 
         print(f"A processar o ficheiro: {caminho_audio} (Engine P2: {transcritor.artifact_version})...\n")
 

@@ -32,7 +32,14 @@ RUN pip install --no-cache-dir --upgrade pip && \
 # 3. Cópia do código-fonte e scripts
 COPY . .
 
-# 4. Permissões de execução para scripts e menu de inicialização
+# 4. Modelo Silero VAD ONNX (executa em CPU via onnxruntime sem depender de PyTorch)
+RUN mkdir -p /app/models && \
+    if [ ! -f /app/models/silero_vad.onnx ]; then \
+        curl -fL --retry 5 -o /app/models/silero_vad.onnx \
+            "https://raw.githubusercontent.com/snakers4/silero-vad/v5.1.2/src/silero_vad/data/silero_vad.onnx"; \
+    fi
+
+# 5. Permissões de execução para scripts e menu de inicialização
 RUN chmod +x run.sh scripts/*.sh
 
 # Ponto de entrada padrão: menu interativo ou execução direta via argumentos

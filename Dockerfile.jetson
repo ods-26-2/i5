@@ -45,12 +45,16 @@ RUN pip3 install --no-cache-dir "p2[trt] @ ${P2_WHEEL_URL}"
 # 4. Cópia do código-fonte e scripts
 COPY . .
 
-# 5. Tokenizer do Whisper-small (usado pelo WhisperBridge em src/whisper_example.py)
+# 5. Tokenizer do Whisper-small e modelo Silero VAD ONNX (100% CPU via onnxruntime, sem PyTorch)
 RUN mkdir -p /app/models && \
     if [ ! -f /app/models/whisper-tokenizer.json ]; then \
         curl -fL --retry 5 -o /app/models/whisper-tokenizer.json \
             "https://huggingface.co/onnx-community/whisper-small/resolve/main/tokenizer.json" && \
         echo "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566  /app/models/whisper-tokenizer.json" | sha256sum -c -; \
+    fi && \
+    if [ ! -f /app/models/silero_vad.onnx ]; then \
+        curl -fL --retry 5 -o /app/models/silero_vad.onnx \
+            "https://raw.githubusercontent.com/snakers4/silero-vad/v5.1.2/src/silero_vad/data/silero_vad.onnx"; \
     fi
 
 # 6. Permissões de execução

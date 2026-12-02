@@ -11,9 +11,9 @@ import unittest
 from pathlib import Path
 
 import numpy as np
-import soundfile as sf
 
 from src.audio_preprocessor import AudioPreprocessor
+from src.pipeline import carregar_audio_16k
 from src.vad_segmenter import VADSegmenter
 
 
@@ -29,8 +29,8 @@ class TestVADAcceptanceCriteria(unittest.TestCase):
         cls.data_file = cls.project_root / "data" / "WhatsApp Ptt 2026-09-16 at 11.29.24.ogg"
         assert cls.data_file.exists(), f"Arquivo de teste não encontrado: {cls.data_file}"
 
-        # Carrega áudio real contendo fala
-        raw_audio, sr = sf.read(str(cls.data_file))
+        # Carrega áudio real contendo fala (suporta .ogg Opus via soundfile/ffmpeg sem depender de librosa)
+        raw_audio, sr = carregar_audio_16k(str(cls.data_file), target_sample_rate=cls.sample_rate)
         assert sr == cls.sample_rate
 
         # Isola um segmento real de fala (~2.1 segundos)

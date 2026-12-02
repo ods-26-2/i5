@@ -8,8 +8,16 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+import importlib.util
+import os
+from pathlib import Path
 from typing import Deque, Generator, List, Optional, Union
 import numpy as np
+
+try:
+    import onnxruntime as ort
+except ImportError:
+    ort = None
 
 try:
     import torch
@@ -20,6 +28,90 @@ try:
     from silero_vad import load_silero_vad
 except ImportError:
     load_silero_vad = None
+
+
+class _PureOnnxSileroVAD:
+    """
+    Wrapper leve do Silero VAD v5 executando 100% via `onnxruntime` + `numpy`,
+    sem nenhuma dependência de PyTorch (`torch`) ou do pacote `silero-vad`.
+    Ideal para a imagem enxuta da Jetson (TensorRT runtime sem PyTorch).
+    """
+
+    def __init__(self, onnx_path: Union[str, Path]):
+        if ort is None:
+            raise ImportError("onnxruntime não está instalado.")
+        self.onnx_path = str(onnx_path)
+        opts = ort.SessionOptions()
+        opts.inter_op_num_threads = 1
+        opts.intra_op_num_threads = 1
+        self.session = ort.InferenceSession(
+            self.onnx_path,
+            providers=["CPUExecutionProvider"],
+            sess_options=opts,
+        )
+        self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._context = np.zeros((1, 64), dtype=np.float32)
+        self._last_sr = 0
+
+    def reset_states(self, batch_size: int = 1) -> None:
+        self._state = np.zeros((2, batch_size, 128), dtype=np.float32)
+        self._context = np.zeros((batch_size, 0), dtype=np.float32)
+        self._last_sr = 0
+
+    def __call__(self, chunk: np.ndarray, sr: int = 16000) -> float:
+        x = np.asarray(chunk, dtype=np.float32)
+        if x.ndim == 1:
+            x = x[np.newaxis, :]
+        batch_size = x.shape[0]
+        context_size = 64 if sr == 16000 else 32
+
+        if self._last_sr and self._last_sr != sr:
+            self.reset_states(batch_size)
+        if self._state.shape[1] != batch_size:
+            self.reset_states(batch_size)
+        if self._context.shape[1] != context_size:
+            self._context = np.zeros((batch_size, context_size), dtype=np.float32)
+
+        x_with_ctx = np.concatenate([self._context, x], axis=1)
+        ort_inputs = {
+            "input": x_with_ctx.astype(np.float32, copy=False),
+            "state": self._state,
+            "sr": np.array(sr, dtype=np.int64),
+        }
+        out, state_n = self.session.run(None, ort_inputs)
+        self._state = state_n
+        self._context = x_with_ctx[:, -context_size:]
+        self._last_sr = sr
+        return float(out[0][0])
+
+
+def _find_silero_onnx_path() -> Optional[Path]:
+    """Localiza `silero_vad.onnx` em caminhos padrão do container, projeto ou pacote."""
+    candidates: List[Path] = []
+    env_path = os.getenv("SILERO_VAD_ONNX_PATH", "").strip()
+    if env_path:
+        candidates.append(Path(env_path))
+
+    project_root = Path(__file__).resolve().parent.parent
+    candidates.extend([
+        Path("/app/models/silero_vad.onnx"),
+        project_root / "models" / "silero_vad.onnx",
+        project_root / "src" / "models" / "silero_vad.onnx",
+    ])
+
+    # Localiza dentro do pacote silero_vad sem precisar importar torch
+    try:
+        spec = importlib.util.find_spec("silero_vad")
+        if spec and spec.submodule_search_locations:
+            for loc in spec.submodule_search_locations:
+                candidates.append(Path(loc) / "data" / "silero_vad.onnx")
+    except Exception:
+        pass
+
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
 
 
 class VADState(Enum):
@@ -108,15 +200,26 @@ class VADSegmenter:
         self.max_pre_roll_chunks = max(1, int(np.ceil(self.pre_pad_samples / self.CHUNK_SIZE)))
         self.post_pad_chunks = int(np.ceil(self.post_pad_samples / self.CHUNK_SIZE))
 
-        # Carrega modelo offline
+        # Carrega Silero VAD offline (prioriza ONNX Runtime puro sem PyTorch; fallback para pacote silero_vad)
         self.use_onnx = use_onnx
-        if load_silero_vad is not None and torch is not None:
+        self.model = None
+        self.vad_backend = "energy_fallback"
+
+        if use_onnx and ort is not None:
+            onnx_file = _find_silero_onnx_path()
+            if onnx_file is not None:
+                try:
+                    self.model = _PureOnnxSileroVAD(onnx_file)
+                    self.vad_backend = "silero_onnx_pure"
+                except Exception:
+                    self.model = None
+
+        if self.model is None and load_silero_vad is not None and torch is not None:
             try:
                 self.model = load_silero_vad(onnx=use_onnx)
+                self.vad_backend = "silero_torch"
             except Exception:
                 self.model = None
-        else:
-            self.model = None
 
         # Estado da máquina e rastreamento adaptativo de energia (locutor próximo vs. vozes de fundo)
         self.state = VADState.SILENCE
@@ -194,13 +297,16 @@ class VADSegmenter:
 
     def _evaluate_chunk(self, chunk: np.ndarray) -> float:
         """
-        Submete um chunk de 512 amostras ao Silero VAD ou calcula energia RMS.
+        Submete um chunk de 512 amostras ao Silero VAD (ONNX puro ou PyTorch) ou calcula energia RMS.
         """
-        if self.model is not None and torch is not None:
-            chunk_tensor = torch.from_numpy(chunk)
-            prob = self.model(chunk_tensor, self.sample_rate).item()
-            return prob
-        # Fallback leve baseado em energia RMS (sem depender de PyTorch)
+        if self.model is not None:
+            if isinstance(self.model, _PureOnnxSileroVAD):
+                return self.model(chunk, self.sample_rate)
+            if torch is not None:
+                chunk_tensor = torch.from_numpy(chunk)
+                prob = self.model(chunk_tensor, self.sample_rate).item()
+                return prob
+        # Fallback leve baseado em energia RMS (último recurso se não houver modelo ONNX)
         rms = float(np.sqrt(np.mean(chunk**2)))
         return min(1.0, rms * 15.0)
 
