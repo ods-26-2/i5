@@ -481,8 +481,8 @@ class RealtimeSpeechPipeline:
 def carregar_audio_16k(file_path: str, target_sample_rate: int = 16000) -> tuple:
     """
     Carrega o arquivo de áudio de forma robusta e o reamostra para 16kHz mono.
-    Tenta librosa primeiro e, se houver incompatibilidade de extensão C (ex.: soxr),
-    usa soundfile + scipy.signal.
+    Tenta soundfile + scipy.signal, depois ffmpeg (suporta .ogg Opus na Jetson),
+    e por fim librosa se disponível.
     """
     try:
         import soundfile as sf
@@ -496,10 +496,36 @@ def carregar_audio_16k(file_path: str, target_sample_rate: int = 16000) -> tuple
             data = sps.resample(data, num_samples).astype(np.float32)
         return data, target_sample_rate
     except Exception:
-        if librosa is not None:
-            data, sr = librosa.load(file_path, sr=target_sample_rate, mono=True)
-            return data, sr
-        raise
+        pass
+
+    try:
+        import shutil
+        import subprocess
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin:
+            proc = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-loglevel", "error",
+                    "-i", str(file_path),
+                    "-ar", str(target_sample_rate),
+                    "-ac", "1",
+                    "-f", "f32le",
+                    "pipe:1",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=True,
+            )
+            data = np.frombuffer(proc.stdout, dtype=np.float32).copy()
+            return data, target_sample_rate
+    except Exception:
+        pass
+
+    if librosa is not None:
+        data, sr = librosa.load(file_path, sr=target_sample_rate, mono=True)
+        return data, sr
+    raise RuntimeError(f"Não foi possível decodificar o arquivo de áudio: {file_path}")
 
 
 def simulate_audio_stream(

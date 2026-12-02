@@ -20,8 +20,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "simulate_realtime": False,
     },
     "shm": {
-        "name": "jetson_audio_stream_raw",
-        "size_bytes": 16384,
+        "name": "jetson_audio_ring_shm",
+        "mode": "auto",
+        "size_bytes": 65544,
         "poll_interval_ms": 5,
         "retry_interval_s": 1.0,
     },
@@ -111,6 +112,9 @@ def load_pipeline_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     env_shm_name = os.getenv("P5_SHM_NAME", "").strip()
     if env_shm_name:
         config.setdefault("shm", {})["name"] = env_shm_name
+    env_shm_mode = os.getenv("P5_SHM_MODE", "").strip()
+    if env_shm_mode:
+        config.setdefault("shm", {})["mode"] = env_shm_mode
     env_shm_size = os.getenv("P5_SHM_SIZE", "").strip()
     if env_shm_size:
         config.setdefault("shm", {})["size_bytes"] = int(env_shm_size)

@@ -27,7 +27,8 @@ else
     PYTHON_EXEC="python3"
 fi
 
-export PYTHONPATH="$I5_DIR"
+export PYTHONPATH="$I5_DIR:/usr/lib/python3.10/dist-packages${PYTHONPATH:+:$PYTHONPATH}"
+export P2_BACKEND="${P2_BACKEND:-trt}"
 
 echo "=================================================================="
 echo "   [CENÁRIO 1 - PRINCIPAL] I5 + P5 KAFKA STREAMING + P2 TENSORRT"
@@ -46,7 +47,7 @@ if [ "$ORIGEM_PASSED" = false ]; then
 fi
 
 P5_INPUT_MODE="${P5_INPUT_MODE:-shm}"
-P5_SHM_NAME="${P5_SHM_NAME:-jetson_audio_stream_raw}"
+P5_SHM_NAME="${P5_SHM_NAME:-jetson_audio_ring_shm}"
 
 if [ "$P5_INPUT_MODE" = "kafka" ]; then
     INPUT_FLAG="--kafka"

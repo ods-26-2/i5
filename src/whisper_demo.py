@@ -157,6 +157,28 @@ def log_mel(samples: FloatArray) -> FloatArray:
     return np.asarray((logs + LOG_SHIFT) / LOG_SHIFT, dtype=np.float32)[np.newaxis]
 
 
+def _has_repetition_loop(generated: Sequence[int], min_repeats: int = 4, max_ngram: int = 8) -> int:
+    """
+    Detecta loop de repetição no final da sequência de tokens (ex.: engine FP16
+    repetindo a mesma palavra/frase indefinidamente). Retorna quantos tokens
+    repetidos devem ser removidos do final (0 se não houver loop).
+    """
+    n = len(generated)
+    for size in range(1, max_ngram + 1):
+        needed = size * min_repeats
+        if n < needed:
+            continue
+        pattern = generated[-size:]
+        repeats = 1
+        pos = n - size
+        while pos - size >= 0 and generated[pos - size : pos] == pattern:
+            repeats += 1
+            pos -= size
+        if repeats >= min_repeats:
+            return (repeats - 1) * size
+    return 0
+
+
 def generate(
     encoder: p2.Handle,
     decoder: p2.Handle,
@@ -170,7 +192,13 @@ def generate(
     prompt = tokenizer.prompt(language)
     tokens = list(prompt)
     probabilities: list[float] = []
-    while len(tokens) < MAX_TOKENS:
+
+    # Limite proporcional à duração do áudio para evitar loops infinitos em FP16
+    audio_seconds = min(float(CHUNK_SECONDS), max(0.5, float(samples.size) / float(SAMPLE_RATE)))
+    max_new_tokens = max(32, min(MAX_TOKENS - len(prompt), int(audio_seconds * 15) + 16))
+    max_total_tokens = min(MAX_TOKENS, len(prompt) + max_new_tokens)
+
+    while len(tokens) < max_total_tokens:
         ids = np.array([tokens], dtype=np.int64)
         step, _ = p2.infer(decoder, {DECODER_TOKENS: ids, DECODER_FEATURES: features})
         logits = np.asarray(step[DECODER_OUTPUT], dtype=np.float32)[0, -1]
@@ -179,6 +207,12 @@ def generate(
             break
         tokens.append(token)
         probabilities.append(_probability(logits, token))
+
+        trim = _has_repetition_loop(tokens[len(prompt) :])
+        if trim > 0:
+            del tokens[-trim:]
+            del probabilities[-trim:]
+            break
     return tokens[len(prompt) :], probabilities
 
 

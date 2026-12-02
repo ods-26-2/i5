@@ -9,10 +9,11 @@ audio:
   simulate_realtime: false        # Se verdadeiro, insere pausas proporcionais de microfone
 
 # Conexão com Shared Memory do P5 (Stream de áudio fora do broker — Sprint 4)
-# Nota: P5_SHM_NAME e P5_SHM_SIZE sobrescrevem estes valores via variável de ambiente.
+# Nota: P5_SHM_NAME, P5_SHM_MODE (auto|ring|single) e P5_SHM_SIZE sobrescrevem via env var.
 shm:
-  name: "jetson_audio_stream_raw" # Segmento POSIX em /dev/shm/<name> criado pelo P5
-  size_bytes: 16384               # Tamanho do buffer compartilhado (16 KB)
+  name: "jetson_audio_ring_shm"   # Padrão P5 1b0d524 (auto faz fallback p/ jetson_audio_stream_raw)
+  mode: "auto"                    # "auto", "ring" (8 slots x 8 KB) ou "single"
+  size_bytes: 65544               # 8 + 8*8192 bytes (ring) ou 16384 (single)
   poll_interval_ms: 5             # Intervalo de leitura (ms)
   retry_interval_s: 1.0           # Espera caso o P5 ainda não tenha criado a SHM
 

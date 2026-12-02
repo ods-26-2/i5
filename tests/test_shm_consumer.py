@@ -25,7 +25,14 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.config_loader import load_pipeline_config
-from src.shm_audio_consumer import ShmAudioConsumer, pack_shm_packet
+from src.shm_audio_consumer import (
+    RING_HEADER_FORMAT,
+    RING_TOTAL_SIZE,
+    ShmAudioConsumer,
+    pack_shm_packet,
+    write_ring_slot,
+)
+from src.whisper_demo import _has_repetition_loop
 
 
 class TestShmAudioConsumer(unittest.TestCase):
@@ -207,6 +214,101 @@ class TestShmAudioConsumer(unittest.TestCase):
                 os.environ.pop("P5_SHM_SIZE", None)
             else:
                 os.environ["P5_SHM_SIZE"] = prev_size
+
+    def test_5_ring_buffer_p5_1b0d524_e_ordem_cronologica(self):
+        """Valida leitura do buffer circular do P5 (1b0d524): 8 slots x 8 KB + horario_iso."""
+        shm_name = f"test_ring_{uuid.uuid4().hex[:8]}"
+        shm_writer = shared_memory.SharedMemory(name=shm_name, create=True, size=RING_TOTAL_SIZE)
+        shm_writer.buf[:8] = struct.pack(RING_HEADER_FORMAT, 0)
+        consumer = ShmAudioConsumer(shm_name=shm_name, shm_mode="auto", target_sample_rate=16000)
+        try:
+            consumer.connect(wait=False)
+            self.assertEqual(consumer._active_mode, "ring")
+
+            pcm = (np.ones(1024) * 12000).astype("<i2").tobytes()
+            for fid in (1, 2, 3):
+                meta = {
+                    "frame_id": fid,
+                    "timestamp_sistema_ns": 1733145600000000000 + fid * 23_000_000,
+                    "horario_iso": f"2026-12-02T10:20:00.0{fid}0000",
+                    "rate": 44100,
+                    "channels": 1,
+                }
+                write_ring_slot(shm_writer.buf, fid, meta, pcm)
+
+            lidos = []
+            for _ in range(3):
+                item = consumer.read_next_chunk()
+                self.assertIsNotNone(item)
+                audio, sr, info = item
+                self.assertEqual(sr, 16000)
+                lidos.append((info["seq_id"], info["captured_at"]))
+
+            self.assertEqual([x[0] for x in lidos], [1, 2, 3])
+            self.assertEqual(lidos[0][1], "2026-12-02T10:20:00.010000")
+            # Sem novos frames -> None
+            self.assertIsNone(consumer.read_next_chunk())
+        finally:
+            consumer.close()
+            shm_writer.close()
+            try:
+                shm_writer.unlink()
+            except FileNotFoundError:
+                pass
+
+    def test_6_reconexao_automatica_quando_shm_e_recriada(self):
+        """Valida que o consumidor detecta mudança de inode e reconecta sem reiniciar o processo."""
+        shm_name = f"test_reconn_{uuid.uuid4().hex[:8]}"
+        shm1 = shared_memory.SharedMemory(name=shm_name, create=True, size=16384)
+        consumer = ShmAudioConsumer(shm_name=shm_name, shm_mode="single", target_sample_rate=16000)
+        shm2 = None
+        try:
+            pcm = (np.ones(320) * 8192).astype("<i2").tobytes()
+            pkt1 = pack_shm_packet(
+                {"frame_id": 10, "iso": "2026-12-02T10:00:00Z", "rate": 16000, "channels": 1},
+                pcm,
+            )
+            shm1.buf[: len(pkt1)] = pkt1
+            res1 = consumer.read_next_chunk()
+            self.assertIsNotNone(res1)
+            self.assertEqual(res1[2]["seq_id"], 10)
+
+            # Remove e recria a SHM (novo inode, frame_id volta para 1)
+            shm1.close()
+            shm1.unlink()
+            shm2 = shared_memory.SharedMemory(name=shm_name, create=True, size=16384)
+            pkt2 = pack_shm_packet(
+                {"frame_id": 1, "iso": "2026-12-02T10:05:00Z", "rate": 16000, "channels": 1},
+                pcm,
+            )
+            shm2.buf[: len(pkt2)] = pkt2
+
+            # Força checagem imediata de inode
+            consumer._last_inode_check = 0.0
+            res2 = consumer.read_next_chunk()
+            self.assertIsNotNone(res2)
+            self.assertEqual(res2[2]["seq_id"], 1)
+            self.assertEqual(res2[2]["captured_at"], "2026-12-02T10:05:00Z")
+        finally:
+            consumer.close()
+            try:
+                shm1.close()
+            except Exception:
+                pass
+            if shm2 is not None:
+                shm2.close()
+                try:
+                    shm2.unlink()
+                except FileNotFoundError:
+                    pass
+
+    def test_7_detector_loop_repeticao_whisper_fp16(self):
+        """Valida corte de repetição infinita no decoder Whisper."""
+        self.assertEqual(_has_repetition_loop([10, 20, 30, 40]), 0)
+        # Padrão de 2 tokens repetido 4 vezes no final -> remove 3 repetições (6 tokens)
+        self.assertEqual(_has_repetition_loop([1, 2, 5, 6, 5, 6, 5, 6, 5, 6]), 6)
+        # Token único repetido 4 vezes -> remove 3 tokens
+        self.assertEqual(_has_repetition_loop([1, 2, 9, 9, 9, 9]), 3)
 
 
 if __name__ == "__main__":
