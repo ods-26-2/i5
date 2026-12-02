@@ -119,27 +119,14 @@ def _create_local_whisper_backend(engine_ref: str, opts: Dict[str, Any]) -> Opti
         ).to(device)
     model.eval()
 
-    # Prompt de vocabulário de domínio para guiar o decoder do Whisper em ambientes ruidosos
-    domain_prompt_text = str(
-        opts.get(
-            "initial_prompt",
-            "Lexie. Olá Lexie, quero fazer um pedido: X-Bacon, X-Salada, X-Tudo, hambúrguer, Coca-Cola, suco de laranja, batata frita.",
-        )
-    )
-    prompt_ids = None
-    if hasattr(processor, "get_prompt_ids") and domain_prompt_text:
-        try:
-            prompt_ids = processor.get_prompt_ids(domain_prompt_text, return_tensors="pt").to(device)
-            if prompt_ids.ndim == 2:
-                prompt_ids = prompt_ids.squeeze(0)
-        except Exception:
-            prompt_ids = None
-
     def _run_local_infer(audio: Any) -> Dict[str, Any]:
         if np is not None and not isinstance(audio, np.ndarray):
             audio_arr = np.asarray(audio, dtype=np.float32).reshape(-1)
         else:
             audio_arr = audio.reshape(-1) if hasattr(audio, "reshape") else audio
+
+        audio_seconds = max(0.5, float(len(audio_arr)) / 16000.0)
+        max_new_tokens = max(24, min(224, int(audio_seconds * 15) + 16))
 
         input_features = processor(
             audio_arr,
@@ -150,17 +137,19 @@ def _create_local_whisper_backend(engine_ref: str, opts: Dict[str, Any]) -> Opti
         gen_kwargs: Dict[str, Any] = {
             "language": "portuguese",
             "task": "transcribe",
+            "max_new_tokens": max_new_tokens,
+            "no_repeat_ngram_size": 4,
+            "repetition_penalty": 1.15,
             "return_dict_in_generate": True,
             "output_scores": True,
         }
-        if prompt_ids is not None:
-            gen_kwargs["prompt_ids"] = prompt_ids
 
         with torch.no_grad():
             try:
                 outputs = model.generate(input_features, **gen_kwargs)
             except Exception:
-                gen_kwargs.pop("prompt_ids", None)
+                gen_kwargs.pop("no_repeat_ngram_size", None)
+                gen_kwargs.pop("repetition_penalty", None)
                 outputs = model.generate(input_features, **gen_kwargs)
 
         transcricao = processor.batch_decode(
