@@ -32,7 +32,7 @@ import struct
 import sys
 import time
 from collections import deque
-from multiprocessing import shared_memory
+from multiprocessing import resource_tracker, shared_memory
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
@@ -94,6 +94,87 @@ def write_ring_slot(
     buf[:RING_HEADER_SIZE] = struct.pack(RING_HEADER_FORMAT, frame_id)
 
 
+class _StatefulStreamingResampler:
+    """
+    Reamostrador contínuo com estado (ex.: 44.100 Hz -> 16.000 Hz em blocos de 23 ms):
+    - Filtro anti-aliasing passa-baixa Butterworth IIR (`sosfilt`) com estado `zi` persistente;
+    - Acumulador racional exato de fase (`src_sr / dst_sr`) garantindo 0,00% de deriva temporal;
+    - Interpolação cúbica Catmull-Rom de 4 pontos contínua entre fronteiras de blocos (sem ruído nas emendas).
+    """
+
+    def __init__(self, src_sr: int, dst_sr: int):
+        self.src_sr = int(src_sr)
+        self.dst_sr = int(dst_sr)
+        divisor = math.gcd(self.src_sr, self.dst_sr)
+        self._step_num = self.src_sr // divisor
+        self._step_den = self.dst_sr // divisor
+
+        # Filtro anti-aliasing somente no downsampling (ex.: 44.1 kHz -> 16 kHz)
+        self._sos = None
+        self._zi = None
+        if self.src_sr > self.dst_sr:
+            cutoff_norm = min(0.95, 0.90 * (self.dst_sr / self.src_sr))
+            self._sos = scipy.signal.butter(8, cutoff_norm, btype="low", output="sos")
+            self._zi = np.zeros((self._sos.shape[0], 2), dtype=np.float64)
+
+        # Histórico de 3 amostras filtradas do bloco anterior para interpolação cúbica contínua
+        self._history = np.zeros(3, dtype=np.float64)
+        self._initialized = False
+        # Posição fracionária relativa ao início do array estendido [hist(3), chunk(N)]
+        # Começa no índice 1.0 (primeira amostra do chunk entra no índice 3; 1 amostra de lookahead)
+        self._pos_num = 3 * self._step_den
+
+    def process(self, chunk: np.ndarray) -> np.ndarray:
+        if chunk.size == 0:
+            return np.empty(0, dtype=np.float32)
+
+        x = np.asarray(chunk, dtype=np.float64)
+        if self._sos is not None:
+            if not self._initialized:
+                self._zi = scipy.signal.sosfilt_zi(self._sos) * float(x[0])
+            x_filt, self._zi = scipy.signal.sosfilt(self._sos, x, zi=self._zi)
+        else:
+            x_filt = x
+
+        if not self._initialized:
+            self._history = np.full(3, float(x_filt[0]), dtype=np.float64)
+            self._initialized = True
+
+        ext = np.concatenate([self._history, x_filt])
+        n_ext = len(ext)
+        # Precisamos de idx + 2 < n_ext => idx <= n_ext - 3
+        max_pos_num = (n_ext - 2) * self._step_den
+
+        if self._pos_num < max_pos_num:
+            count = ((max_pos_num - 1 - self._pos_num) // self._step_num) + 1
+            pos_nums = self._pos_num + np.arange(count, dtype=np.int64) * self._step_num
+            idx = (pos_nums // self._step_den).astype(np.int64)
+            t = (pos_nums % self._step_den).astype(np.float64) / float(self._step_den)
+
+            y0 = ext[idx - 1]
+            y1 = ext[idx]
+            y2 = ext[idx + 1]
+            y3 = ext[idx + 2]
+
+            # Interpolação cúbica Catmull-Rom (C1 contínua, ótima resposta em frequência)
+            t2 = t * t
+            t3 = t2 * t
+            out = 0.5 * (
+                (2.0 * y1)
+                + (-y0 + y2) * t
+                + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
+                + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3
+            )
+            self._pos_num = int(pos_nums[-1]) + self._step_num
+        else:
+            out = np.empty(0, dtype=np.float64)
+
+        # Desloca a referência de índice pelo tamanho do bloco consumido (N = len(x_filt))
+        self._pos_num -= len(x_filt) * self._step_den
+        self._history = ext[-3:].copy()
+        return out.astype(np.float32)
+
+
 class ShmAudioConsumer:
     """
     Consumidor de Shared Memory dedicado à ingestão de áudio do P5 para o componente I5,
@@ -134,6 +215,7 @@ class ShmAudioConsumer:
         self._last_seq: Any = None
         self._ring_last_read: int = 0
         self._pending_ring_frames: Deque[Tuple[np.ndarray, int, Dict[str, Any]]] = deque()
+        self._resampler: Optional[_StatefulStreamingResampler] = None
         self.running = False
 
     @classmethod
@@ -203,6 +285,7 @@ class ShmAudioConsumer:
         self._last_seq = None
         self._ring_last_read = 0
         self._pending_ring_frames.clear()
+        self._resampler = None
 
     def _check_recreated(self) -> bool:
         """
@@ -246,6 +329,11 @@ class ShmAudioConsumer:
             for name in candidates:
                 try:
                     shm = shared_memory.SharedMemory(name=name, create=False)
+                    # Evita que o resource_tracker do Python 3.10+ apague o segmento do P5 ao encerrar o I5
+                    try:
+                        resource_tracker.unregister(shm._name, "shared_memory")
+                    except Exception:
+                        pass
                     self._shm = shm
                     self._active_shm_name = name
                     self._active_mode = self._detect_mode(name, shm.size)
@@ -411,10 +499,16 @@ class ShmAudioConsumer:
             audio_arr = audio_arr[: n_frames * channels].reshape(n_frames, channels).mean(axis=1)
 
         if sample_rate != self.target_sample_rate and audio_arr.size > 0:
-            divisor = math.gcd(int(sample_rate), int(self.target_sample_rate))
-            up = int(self.target_sample_rate) // divisor
-            down = int(sample_rate) // divisor
-            audio_arr = scipy.signal.resample_poly(audio_arr, up, down)
+            if (
+                self._resampler is None
+                or self._resampler.src_sr != int(sample_rate)
+                or self._resampler.dst_sr != int(self.target_sample_rate)
+            ):
+                self._resampler = _StatefulStreamingResampler(
+                    src_sr=int(sample_rate),
+                    dst_sr=int(self.target_sample_rate),
+                )
+            audio_arr = self._resampler.process(audio_arr)
             sample_rate = self.target_sample_rate
 
         return audio_arr.astype(np.float32), int(sample_rate)

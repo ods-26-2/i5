@@ -122,10 +122,12 @@ class AudioPreprocessor:
         magnitude = np.abs(stft_matrix)
         phase = np.angle(stft_matrix)
 
-        # Estima o piso de ruído usando os quadros mais silenciosos (ignorando zeros digitais puros)
+        # Estima o piso de ruído usando os quadros mais silenciosos (ignorando zeros digitais puros).
+        # Se mais de 50% do áudio já for silêncio digital puro, não há ruído estacionário de fundo
+        # (evita estimar a própria fala como ruído e subtrair fala de si mesma).
         frame_energies = np.mean(magnitude, axis=0)
         non_zero_energies = frame_energies[frame_energies > 1e-6]
-        if len(non_zero_energies) == 0:
+        if len(non_zero_energies) == 0 or len(non_zero_energies) < 0.5 * len(frame_energies):
             return audio
 
         cutoff_energy = np.percentile(non_zero_energies, noise_percentile)

@@ -310,6 +310,85 @@ class TestShmAudioConsumer(unittest.TestCase):
         # Token único repetido 4 vezes -> remove 3 tokens
         self.assertEqual(_has_repetition_loop([1, 2, 9, 9, 9, 9]), 3)
 
+    def test_8_resource_tracker_nao_apaga_segmento_p5_ao_sair(self):
+        """
+        Garante que ao encerrar o processo consumidor I5, o resource_tracker do Python
+        NÃO apaga o segmento `/dev/shm/<name>` pertencente ao P5.
+        """
+        import subprocess
+
+        shm_name = f"test_p5_rt_{uuid.uuid4().hex[:8]}"
+        shm = shared_memory.SharedMemory(name=shm_name, create=True, size=RING_TOTAL_SIZE)
+        try:
+            code = (
+                "from src.shm_audio_consumer import ShmAudioConsumer; "
+                f"c = ShmAudioConsumer(shm_name='{shm_name}', shm_mode='ring'); "
+                "c.connect(wait=False); "
+                "c.close()"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", code],
+                cwd=str(PROJECT_ROOT),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(proc.returncode, 0)
+            # O segmento do P5 DEVE continuar existindo após o término do processo filho!
+            self.assertTrue(
+                os.path.exists(f"/dev/shm/{shm_name}"),
+                f"Segmento /dev/shm/{shm_name} foi apagado indevidamente pelo resource_tracker!",
+            )
+        finally:
+            shm.close()
+            try:
+                shm.unlink()
+            except FileNotFoundError:
+                pass
+
+    def test_9_reamostragem_44100_para_16000_com_estado_sem_deriva_e_alta_snr(self):
+        """
+        Valida que a reamostragem contínua bloco a bloco (1024 amostras @ 44,1 kHz -> 16 kHz)
+        elimina a deriva temporal (< 0,01%) e mantém SNR > 45 dB sem cliques nas emendas.
+        """
+        src_sr = 44100
+        dst_sr = 16000
+        n_blocks = 100
+        block_size = 1024
+        total_in = n_blocks * block_size
+
+        t = np.arange(total_in, dtype=np.float64) / src_sr
+        sine_in = 0.5 * np.sin(2.0 * np.pi * 1000.0 * t)
+        pcm_in = (sine_in * 32767.0).astype("<i2")
+
+        consumer = ShmAudioConsumer(target_sample_rate=dst_sr)
+        out_chunks = []
+        for i in range(n_blocks):
+            blk = pcm_in[i * block_size : (i + 1) * block_size]
+            dec, sr = consumer.decodificar_audio(
+                blk.tobytes(),
+                sample_rate=src_sr,
+                channels=1,
+                sample_format="S16LE",
+            )
+            self.assertEqual(sr, dst_sr)
+            out_chunks.append(dec)
+
+        out = np.concatenate(out_chunks)
+        expected_len = total_in * dst_sr / src_sr
+        drift_pct = abs(len(out) - expected_len) / expected_len * 100.0
+        self.assertLess(drift_pct, 0.01, f"Deriva temporal excessiva: {drift_pct:.4f}%")
+
+        # Mede SNR da senoide pura de 1 kHz reconstruída (descartando transiente inicial de 200 amostras)
+        seg = out[200:-200].astype(np.float64)
+        t_out = np.arange(len(seg), dtype=np.float64) / dst_sr
+        basis = np.column_stack([np.sin(2.0 * np.pi * 1000.0 * t_out), np.cos(2.0 * np.pi * 1000.0 * t_out)])
+        coeffs, _, _, _ = np.linalg.lstsq(basis, seg, rcond=None)
+        fitted = basis @ coeffs
+        err = seg - fitted
+        snr_db = 10.0 * np.log10(np.mean(fitted**2) / (np.mean(err**2) + 1e-12))
+        self.assertGreater(snr_db, 45.0, f"SNR nas emendas abaixo do esperado: {snr_db:.2f} dB")
+
 
 if __name__ == "__main__":
     unittest.main()
