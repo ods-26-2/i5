@@ -44,6 +44,9 @@ LEXIE_ALIASES: Tuple[str, ...] = (
     "lecce",
     "lechi",
     "lesi",
+    "lele",
+    "aixi",
+    "laixi",
     "alex",
     "alexia",
     "alexa",
@@ -57,6 +60,7 @@ LEXIE_BIGRAM_ALIASES: Tuple[Tuple[str, str], ...] = (
     ("le", "xi"),
     ("le", "que"),
     ("ole", "xi"),
+    ("l", "aixi"),
 )
 
 

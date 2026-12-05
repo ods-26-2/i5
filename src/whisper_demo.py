@@ -157,15 +157,18 @@ def log_mel(samples: FloatArray) -> FloatArray:
     return np.asarray((logs + LOG_SHIFT) / LOG_SHIFT, dtype=np.float32)[np.newaxis]
 
 
-def _has_repetition_loop(generated: Sequence[int], min_repeats: int = 4, max_ngram: int = 8) -> int:
+def _has_repetition_loop(generated: Sequence[int], min_repeats: int = 4, max_ngram: int = 40) -> int:
     """
     Detecta loop de repetição no final da sequência de tokens (ex.: engine FP16
-    repetindo a mesma palavra/frase indefinidamente). Retorna quantos tokens
-    repetidos devem ser removidos do final (0 se não houver loop).
+    repetindo a mesma palavra ou frase inteira indefinidamente).
+    - Para 1-2 tokens (gagueira curta): exige `min_repeats` (padrão 4) repetições seguidas.
+    - Para frases de 3 a 40 tokens (ex.: "Léx. Eu quero uma Coca-cola."): corta já na 2ª repetição seguida!
+    Retorna quantos tokens repetidos devem ser removidos do final (0 se não houver loop).
     """
     n = len(generated)
     for size in range(1, max_ngram + 1):
-        needed = size * min_repeats
+        req_repeats = 2 if size >= 3 else min_repeats
+        needed = size * req_repeats
         if n < needed:
             continue
         pattern = generated[-size:]
@@ -174,7 +177,7 @@ def _has_repetition_loop(generated: Sequence[int], min_repeats: int = 4, max_ngr
         while pos - size >= 0 and generated[pos - size : pos] == pattern:
             repeats += 1
             pos -= size
-        if repeats >= min_repeats:
+        if repeats >= req_repeats:
             return (repeats - 1) * size
     return 0
 

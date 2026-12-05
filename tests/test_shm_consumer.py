@@ -303,12 +303,23 @@ class TestShmAudioConsumer(unittest.TestCase):
                     pass
 
     def test_7_detector_loop_repeticao_whisper_fp16(self):
-        """Valida corte de repetição infinita no decoder Whisper."""
+        """Valida corte de repetição infinita (palavras e frases longas) no decoder Whisper."""
+        from src.TranscriptionWhisper import TranscritorWhisper
+
         self.assertEqual(_has_repetition_loop([10, 20, 30, 40]), 0)
         # Padrão de 2 tokens repetido 4 vezes no final -> remove 3 repetições (6 tokens)
         self.assertEqual(_has_repetition_loop([1, 2, 5, 6, 5, 6, 5, 6, 5, 6]), 6)
         # Token único repetido 4 vezes -> remove 3 tokens
         self.assertEqual(_has_repetition_loop([1, 2, 9, 9, 9, 9]), 3)
+        # Frase de 11 tokens repetida 2 vezes seguidas (ex: "Léx. Eu quero uma Coca-cola." x2) -> corta a 2ª
+        frase_11 = list(range(100, 111))
+        self.assertEqual(_has_repetition_loop(frase_11 + frase_11), 11)
+        # Camada textual de deduplicação
+        repetido = " ".join(["Léx. Eu quero uma Coca-cola."] * 7)
+        self.assertEqual(
+            TranscritorWhisper._remover_repeticoes_texto(repetido),
+            "Léx. Eu quero uma Coca-cola.",
+        )
 
     def test_8_resource_tracker_nao_apaga_segmento_p5_ao_sair(self):
         """

@@ -222,6 +222,7 @@ class TranscritorWhisper:
             transcricao = str(resultado_infer).strip()
             confianca = 0.85 if transcricao else 0.0
 
+        transcricao = self._remover_repeticoes_texto(transcricao)
         transcricao_limpa = self._preprocessar_texto(transcricao)
 
         envelope = construir_envelope_transcricao(
@@ -290,6 +291,36 @@ class TranscritorWhisper:
 
         confianca_media = sum(probabilidades_tokens) / len(probabilidades_tokens)
         return round(confianca_media, 4)
+
+    @staticmethod
+    def _remover_repeticoes_texto(texto: str) -> str:
+        """
+        Camada extra de proteção contra loops de alucinação do Whisper FP16:
+        colapsa qualquer frase/trecho repetido consecutivamente (>= 2x) mantendo uma única ocorrência.
+        Ex.: "Léx. Eu quero uma Coca-cola. Léx. Eu quero uma Coca-cola." -> "Léx. Eu quero uma Coca-cola."
+        """
+        if not texto or len(texto) < 12:
+            return texto
+        limpo = re.sub(r"\s+", " ", texto).strip()
+        # 1. Colapsa qualquer substring de >= 8 caracteres repetida consecutivamente (case-insensitive)
+        limpo = re.sub(r"(.{8,}?)(?:\s+\1)+", r"\1", limpo, flags=re.IGNORECASE)
+        # 2. Colapsa sequências repetidas de palavras (2 a 20 palavras repetidas seguidas)
+        palavras = limpo.split()
+        n = len(palavras)
+        if n >= 4:
+            for tam in range(2, min(21, n // 2 + 1)):
+                i = 0
+                while i + 2 * tam <= len(palavras):
+                    bloco = [p.lower() for p in palavras[i : i + tam]]
+                    j = i + tam
+                    while j + tam <= len(palavras) and [p.lower() for p in palavras[j : j + tam]] == bloco:
+                        j += tam
+                    if j > i + tam:
+                        del palavras[i + tam : j]
+                    else:
+                        i += 1
+            limpo = " ".join(palavras)
+        return limpo.strip()
 
     def _preprocessar_texto(self, texto: str) -> str:
         """
